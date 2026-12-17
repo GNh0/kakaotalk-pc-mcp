@@ -1,0 +1,17 @@
+# runtime data — never commit (watchlist, state, captured chat logs)
+data/
+
+# python
+__pycache__/
+*.pyc
+
+# decrypted / captured artifacts
+*.sqlite
+*.jsonl
+*.log
+*.bak-*
+
+# scratch
+_*.py
+_*.out
+_*.txt
