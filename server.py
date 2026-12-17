@@ -21,12 +21,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from mcp.server.fastmcp import FastMCP
 
-from kakao import engine
-from kakao.store import Accounts
+from kakao import engine, paths
+from kakao.store import KINDS, Accounts, _ext, _unique, safe_name
 
 mcp = FastMCP("kakaotalk-local")
 
-_ACC = Accounts(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+_ACC = Accounts(paths.data_dir())
 
 _lock = threading.Lock()
 _session = None
@@ -61,6 +61,32 @@ def _get_session(require_registered=True):
 
 def _store(s):
     return _ACC.store(s.account)
+
+
+_SETUP_Q = ("First-time setting not chosen yet. Ask the user once whether to save "
+            "attachments together with the chat logs: KakaoTalk's links expire "
+            "(images within about 3 days), so a saved copy is the only way to keep "
+            "them. Recommend images and files up to 25 MB each, videos off (videos "
+            "take the most space). Then call settings(save_attachments='on' or "
+            "'off'; attachment_types / max_attachment_mb if they want otherwise). "
+            "Saved logs are encrypted by default; also suggest making a key "
+            "recovery file once (backup_key) so the logs survive a Windows reinstall.")
+
+
+def _with_setup(out):
+    """Add the one-time setup question while it is unanswered."""
+    if _ACC.settings().get("save_attachments") is None:
+        out["setup_question"] = _SETUP_Q
+    return out
+
+
+def _save_attachments(st, rid, limit=0):
+    """Save copies of the room's new attachments if the user chose to."""
+    try:
+        r = st.fetch_attachments(rid, engine.fetch_to_file, limit=limit)
+    except Exception as e:
+        return {"error": str(e)}
+    return r if any(r.values()) else None
 
 
 def _fmt_time(ts):
@@ -129,7 +155,10 @@ def status() -> dict:
     else:
         out["note"] = ("This account is not registered, so nothing is read or "
                        "logged. Call register_account() only if it is your own.")
-    return out
+        return out
+    out["settings"] = _ACC.settings()
+    out["data_folder"] = _ACC.base
+    return _with_setup(out)
 
 
 @mcp.tool()
@@ -143,7 +172,7 @@ def register_account(label: str = "") -> dict:
     _ACC.set_registered(s.account, True)
     if label.strip():
         _ACC.set_label(s.account, label.strip())
-    return {"account": _ACC.label(s.account), "registered": True}
+    return _with_setup({"account": _ACC.label(s.account), "registered": True})
 
 
 @mcp.tool()
@@ -263,14 +292,25 @@ def new_messages(since: int, room: str = "") -> dict:
 
 
 @mcp.tool()
-def download_attachment(room: str, log_id: int, save_dir: str = "") -> dict:
-    """Download a message's image/video/file attachment to a local folder.
-
-    `room` is a room_id or name substring, `log_id` is the message's log_id
-    (from read_room). Media is fetched from KakaoTalk's signed CDN url; the
-    url expires, so this works only for reasonably recent messages.
-    Returns the saved file path.
-    """
+def download_attachment(room: str, log_id: int, save_dir: str = "",
+                        account: str = "") -> dict:
+    """Save a message's image/video/file into a folder under a readable name
+    (files keep their original name). Uses the saved copy when there is one —
+    that works after the link expired and with KakaoTalk closed. Otherwise
+    downloads from KakaoTalk's link, which expires within days.
+    `room` is a room_id or name, `log_id` comes from read_log/read_room.
+    Default folder: Downloads/kakao_media."""
+    save_dir = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
+                                        "kakao_media")
+    hit = _one_tracked(room, account)
+    if hit:
+        key, rid, _name = hit
+        st = _ACC.store(key)
+        m = st.find_message(rid, log_id)
+        if m:
+            paths = st.export_attachment(rid, m, save_dir)
+            if paths:
+                return {"paths": paths, "source": "saved copy"}
     s = _get_session()
     rid = _resolve_room(s, room)
     target = None
@@ -283,17 +323,203 @@ def download_attachment(room: str, log_id: int, save_dir: str = "") -> dict:
     att = target.get("attachment")
     if not att:
         raise RuntimeError("Message %s has no downloadable attachment." % log_id)
-    url = att.get("url") or (att.get("urls") or [None])[0]
-    if not url:
-        raise RuntimeError("Attachment has no url (type=%s)." % target.get("type"))
-    save_dir = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
-                                        "kakao_media")
+    urls = [att["url"]] if att.get("url") else [u for u in att.get("urls") or [] if u]
+    if not urls:
+        raise RuntimeError("Attachment has no link (type=%s)." % target.get("type"))
     os.makedirs(save_dir, exist_ok=True)
-    ext = os.path.splitext(url.split("?", 1)[0])[1] or ".bin"
-    dest = os.path.join(save_dir, "kakao_%s_%s%s" % (rid, log_id, ext))
-    info = engine.download_attachment(url, dest)
-    info.update({"kind": att.get("kind"), "name": att.get("name")})
-    return info
+    paths = []
+    stamp = datetime.datetime.fromtimestamp(int(target.get("sent_at") or 0)) \
+        .strftime("%Y-%m-%d_%H%M")
+    for i, url in enumerate(urls):
+        tmp = os.path.join(save_dir, ".kakao-%s.part" % os.urandom(6).hex())
+        try:
+            size, sha = engine.fetch_to_file(url, tmp)
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if code in (403, 404, 410):
+                raise RuntimeError("The link has expired (HTTP %s) and no copy was "
+                                   "saved, so this attachment cannot be retrieved." % code)
+            raise
+        want = (att.get("sha1s") or [None] * len(urls))[i] if att.get("kind") == "images" \
+            else att.get("sha1")
+        if want and str(want).lower() != sha:
+            os.remove(tmp)
+            raise RuntimeError("The download does not match KakaoTalk's checksum; "
+                               "try again.")
+        if att.get("kind") == "file" and att.get("name"):
+            nice = safe_name(att["name"], 120)
+        else:
+            with open(tmp, "rb") as f:
+                ext = _ext(att, f.read(16))
+            label = {"image": "사진", "images": "사진", "video": "동영상"}.get(
+                att.get("kind"), "첨부")
+            nice = "%s_%s%s%s" % (stamp, label, "_%d" % (i + 1) if len(urls) > 1 else "", ext)
+        dest = _unique(os.path.join(save_dir, nice))
+        os.replace(tmp, dest)
+        paths.append(dest)
+    return {"paths": paths, "source": "link", "kind": att.get("kind")}
+
+
+def _flag(value, name, allow_default=False):
+    v = str(value).strip().lower()
+    if not v:
+        return None
+    if v in ("on", "true", "yes", "1"):
+        return True
+    if v in ("off", "false", "no", "0"):
+        return False
+    if allow_default and v == "default":
+        return "default"
+    raise RuntimeError("%s must be 'on' or 'off'%s." % (
+        name, " (or 'default')" if allow_default else ""))
+
+
+@mcp.tool()
+def settings(encrypt_logs: str = "", save_attachments: str = "",
+             attachment_types: str | list[str] = "", max_attachment_mb: int = 0,
+             room: str = "", account: str = "") -> dict:
+    """Show or change how saved logs are kept (empty = leave as is). Change
+    these only when the user asks or answers the one-time setup question.
+
+    `encrypt_logs`: 'on' (default) keeps logs and saved attachments encrypted
+    with a key only this Windows user can open; 'off' keeps a readable copy
+    (monthly .jsonl files and attachments under their own names). Switching
+    converts everything already saved.
+    `save_attachments`: 'on' keeps copies of attachments when messages are
+    logged (links expire within days); 'off' keeps only the messages. With
+    `room` it applies to that saved room only ('default' = follow the
+    general setting).
+    `attachment_types`: comma list of image, file, video.
+    `max_attachment_mb`: larger attachments are skipped (not deleted later).
+    """
+    out = {}
+    att = _flag(save_attachments, "save_attachments", allow_default=bool(room))
+    if room.strip():
+        hit = _one_tracked(room, account)
+        if not hit:
+            raise RuntimeError("'%s' is not a saved room; read it with read_log first."
+                               % room)
+        key, rid, name = hit
+        st = _ACC.store(key)
+        if att is not None:
+            st.set_room_attachments(rid, None if att == "default" else att)
+            r = _save_attachments(st, rid)
+            if r:
+                out["attachments_saved_now"] = r
+        out["room"] = {"name": name, "account": _ACC.label(key),
+                       "save_attachments": st.room_info(rid).get("attachments")}
+        out["settings"] = _ACC.settings()
+        return out
+    enc = _flag(encrypt_logs, "encrypt_logs")
+    change = {}
+    if isinstance(attachment_types, (list, tuple)):
+        attachment_types = ",".join(str(k) for k in attachment_types)
+    if attachment_types.strip():
+        kinds = [k.strip().lower() for k in attachment_types.replace(" ", ",").split(",")
+                 if k.strip()]
+        bad = [k for k in kinds if k not in KINDS]
+        if bad:
+            raise RuntimeError("Unknown attachment type %s; use %s." % (bad, ", ".join(KINDS)))
+        change["attachment_types"] = kinds
+    if int(max_attachment_mb or 0) > 0:
+        change["max_attachment_mb"] = int(max_attachment_mb)
+    if att is not None:
+        change["save_attachments"] = att
+    if change:
+        _ACC.set_settings(**change)
+    if enc is not None and enc != _ACC.settings()["encrypt_logs"]:
+        out["rooms_converted"] = _ACC.set_encryption(enc)
+    if _ACC.settings().get("save_attachments") and change:
+        # links expire: save what is still available right away
+        saved = {}
+        for key in _ACC.registered():
+            st = _ACC.store(key)
+            for rid, name in st.watchlist().items():
+                r = _save_attachments(st, rid)
+                if r:
+                    saved["%s / %s" % (_ACC.label(key), name)] = r
+        out["attachments_saved_now"] = saved
+    out["settings"] = _ACC.settings()
+    return out
+
+
+@mcp.tool()
+def usage() -> dict:
+    """How much disk the saved logs and attachments use, per account and
+    room, attachments by type and year. Nothing is ever deleted
+    automatically; to save space, narrow attachment_types or
+    max_attachment_mb, or turn attachments off for a room (settings)."""
+    out = {"data_folder": _ACC.base, "accounts": {}}
+    for key in _ACC.registered():
+        out["accounts"][_ACC.label(key)] = _ACC.store(key).usage()
+    return out
+
+
+@mcp.tool()
+def backup_key(save_path: str, password: str) -> dict:
+    """Write a recovery file for the encryption key, protected by
+    `password` (at least 8 characters). Without it, encrypted logs are lost
+    if Windows is reinstalled or the logs move to another PC. Ask the user
+    for the password and where to keep the file (ideally off this PC, e.g. a
+    USB drive); the password passes through this chat, so it should be one
+    used nowhere else."""
+    _ACC.key_ready()
+    path = save_path.strip()
+    if not path:
+        raise RuntimeError("save_path is empty")
+    if os.path.isdir(path):
+        path = os.path.join(path, "kakaotalk-pc-mcp-key-recovery.ktrk")
+    path = _unique(path)
+    with open(path, "wb") as f:
+        f.write(_ACC.vault.export_recovery(password))
+    return {"file": path, "note": "Keep this file and its password; both are needed."}
+
+
+@mcp.tool()
+def restore_key(path: str, password: str) -> dict:
+    """Restore the encryption key from a recovery file made by backup_key
+    (after a Windows reinstall or on a new PC). Refuses if a key already
+    exists, so it never replaces a working key."""
+    with open(path, "rb") as f:
+        master = _ACC.vault.read_recovery(f.read(), password)
+    _ACC.vault.restore(master)
+    return {"restored": True, "accounts": [_ACC.label(k) for k in _ACC.registered()]}
+
+
+@mcp.tool()
+def export_log(room: str, save_dir: str = "", account: str = "") -> dict:
+    """Write a saved room's log as a readable plain-text file, plus its saved
+    attachments, into a folder (default Downloads/kakao_export/<room>). Use
+    when the user wants a plain copy; the export is not encrypted."""
+    hit = _one_tracked(room, account)
+    if not hit:
+        raise RuntimeError("'%s' is not saved for any registered account; read it "
+                           "with read_log first." % room)
+    key, rid, name = hit
+    st = _ACC.store(key)
+    safe = safe_name(name)
+    folder = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
+                                      "kakao_export", safe)
+    os.makedirs(folder, exist_ok=True)
+    msgs = st.read_log(rid, limit=10 ** 9)
+    files = 0
+    lines = []
+    for m in msgs:
+        text = m.get("text") or ""
+        att = m.get("attachment")
+        if att:
+            got = st.export_attachment(rid, m, os.path.join(folder, "attachments"))
+            files += len(got)
+            label = ", ".join(os.path.basename(p) for p in got) or (
+                att.get("name") or att.get("kind") or "attachment")
+            text = (text + " " if text and m.get("type") not in (2, 3, 18, 27) else "") \
+                + "[%s]" % label
+        lines.append("[%s] %s: %s" % (_fmt_time(m.get("sent_at")), m.get("author"), text))
+    path = _unique(os.path.join(folder, "%s.txt" % safe))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return {"file": path, "messages": len(msgs), "attachments": files,
+            "account": _ACC.label(key)}
 
 
 def _resolve_any(s, query):
@@ -370,8 +596,8 @@ def track(room: str, auto: bool = True) -> dict:
     s = _get_session()
     rid, name = _resolve_any(s, room)
     _store(s).track(rid, name, auto=auto)
-    return {"room_id": rid, "name": name, "account": _ACC.label(s.account),
-            "auto": bool(auto), "auto_capture_running": _auto_capture_on()}
+    return _with_setup({"room_id": rid, "name": name, "account": _ACC.label(s.account),
+                        "auto": bool(auto), "auto_capture_running": _auto_capture_on()})
 
 
 @mcp.tool()
@@ -401,6 +627,7 @@ def list_tracked() -> list:
                 "room_id": rid,
                 "name": name,
                 "auto": st.is_auto(rid),
+                "save_attachments": st.room_info(rid).get("attachments"),
                 "logged": st.log_count(rid),
                 "last_captured": _fmt_time(st.last_sent_at(rid)),
             })
@@ -432,11 +659,15 @@ def sync(rooms: str = "") -> dict:
     for rid, name in targets:
         try:
             n = len(st.capture(rid, s.fetcher(rid)))
-            result.append({"room_id": rid, "name": name, "new": n,
-                           "total_logged": st.log_count(rid)})
+            r = {"room_id": rid, "name": name, "new": n,
+                 "total_logged": st.log_count(rid)}
+            saved = _save_attachments(st, rid)
+            if saved:
+                r["attachments"] = saved
+            result.append(r)
         except Exception as e:
             result.append({"room_id": rid, "name": name, "skipped": str(e)})
-    return {"account": _ACC.label(s.account), "synced": result}
+    return _with_setup({"account": _ACC.label(s.account), "synced": result})
 
 
 def _parse_when(value):
@@ -457,7 +688,7 @@ def _parse_when(value):
 @mcp.tool()
 def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
              sender: str = "", since: str = "", until: str = "") -> dict:
-    """Read a room's captured log (plaintext), newest messages last.
+    """Read a room's saved log, newest messages last.
 
     Reads the saved log of a registered account, so it works even when the
     room is not currently readable or KakaoTalk is closed — prefer it for
@@ -472,6 +703,8 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
     `newly_saved: true`), and a room that is not auto-recorded gets its new
     messages captured now when KakaoTalk is running. Rooms the user asked to
     record continuously (`auto`) are kept fresh by the scheduled task.
+    Attachments show `saved: true` when a copy is kept (get it with
+    download_attachment).
     """
     hit = _one_tracked(room, account)
     newly, note = False, ""
@@ -494,23 +727,19 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
         except Exception as e:             # e.g. not readable yet: return what is saved
             note = ("Could not capture new messages now: %s Open the room once in "
                     "KakaoTalk (or wait for a message) and read again." % e)
+    saved = _save_attachments(st, rid, limit=100)
     kw, sd = keyword.strip().lower(), sender.strip().lower()
     t0, t1 = _parse_when(since), _parse_when(until)
     match = None
-    if kw or sd or t0 is not None or t1 is not None:
+    if kw or sd:
         def match(m):
             if kw and kw not in (m.get("text") or "").lower():
                 return False
             if sd and sd not in (m.get("author") or "").lower():
                 return False
-            ts = m.get("sent_at") or 0
-            if t0 is not None and ts < t0:
-                return False
-            if t1 is not None and ts >= t1:
-                return False
             return True
     msgs = _decorate(st.read_log(rid, limit=max(1, min(int(limit), 1000)),
-                                 match=match), key)
+                                 match=match, since=t0, until=t1), key)
     out = {"room_id": rid, "name": name, "account": _ACC.label(key),
            "last_captured": _fmt_time(st.last_sent_at(rid)),
            "count": len(msgs), "messages": msgs}
@@ -519,9 +748,11 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
         out["auto_capture_running"] = _auto_capture_on()
     if newly:
         out["newly_saved"] = True
+    if saved:
+        out["attachments_saved_now"] = saved
     if note:
         out["note"] = note
-    return out
+    return _with_setup(out)
 
 
 if __name__ == "__main__":

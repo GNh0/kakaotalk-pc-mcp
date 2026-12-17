@@ -18,13 +18,25 @@ import argparse
 import datetime
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from kakao import engine
+from kakao import engine, paths
 from kakao.store import Accounts
 
-_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+LOG_MAX = 1 << 20          # sync.log is rotated beyond this
+
+
+def _log_path(requested, data):
+    """The log file to append to. A task made by an older version still
+    points into <program folder>/data; follow the data to its new place."""
+    if not requested:
+        return ""
+    legacy = os.path.normcase(os.path.abspath(paths.LEGACY))
+    if os.path.normcase(os.path.abspath(requested)).startswith(legacy + os.sep):
+        return os.path.join(data, os.path.basename(requested))
+    return requested
 
 
 def _resolve_any(s, query):
@@ -52,12 +64,15 @@ def main(argv=None):
     ap.add_argument("--log", default="", help="also append output to this file (for scheduled runs)")
     args = ap.parse_args(argv)
 
-    logfile = args.log
+    data = paths.data_dir()
+    logfile = _log_path(args.log, data)
 
     def emit(line):
         print(line)
         if logfile:
             try:
+                if os.path.exists(logfile) and os.path.getsize(logfile) > LOG_MAX:
+                    os.replace(logfile, logfile + ".old")
                 with open(logfile, "a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
             except OSError:
@@ -69,7 +84,7 @@ def main(argv=None):
         emit("[%s] KakaoTalk not running; skipped." % stamp)
         return 2
 
-    accounts = Accounts(_DATA)
+    accounts = Accounts(data)
     s = engine.KakaoSession(pid)
     if not accounts.is_registered(s.account):
         # someone else's (or a not-yet-registered) account: read nothing
@@ -95,22 +110,57 @@ def main(argv=None):
             emit("[%s] no rooms set to record automatically; nothing to sync." % stamp)
         return 0
 
-    total_new = 0
+    # with encryption on, the log names no rooms or accounts
+    hide = bool(accounts.settings().get("encrypt_logs"))
+    total_new = files = 0
     parts = []
-    for rid, name in targets:
+    for i, (rid, name) in enumerate(targets, 1):
+        label = "room %d" % i if hide else name
         try:
             n = len(store.capture(rid, s.fetcher(rid)))
             total_new += n
             if n:
-                parts.append("%s +%d" % (name, n))
+                parts.append("%s +%d" % (label, n))
         except Exception as e:
-            parts.append("%s skip(%s)" % (name, e))
+            parts.append("%s skip(%s)" % (label, _reason(e, hide)))
+        try:                    # links expire within days: keep copies now
+            got = store.fetch_attachments(rid, engine.fetch_to_file)
+            files += got["saved"]
+            if got["failed"]:
+                parts.append("%s files failed %d" % (label, got["failed"]))
+        except Exception as e:
+            parts.append("%s files skip(%s)" % (label, _reason(e, hide)))
 
-    if total_new or not args.quiet or any("skip(" in p for p in parts):
+    _compact_daily(store, data)
+    if total_new or not args.quiet or any("skip(" in p or "failed" in p for p in parts):
         detail = "; ".join(parts) if parts else "no new messages"
-        emit("[%s] [%s] synced %d room(s), %d new -- %s"
-             % (stamp, accounts.label(s.account), len(targets), total_new, detail))
+        who = "" if hide else "[%s] " % accounts.label(s.account)
+        emit("[%s] %ssynced %d room(s), %d new, %d file(s) -- %s"
+             % (stamp, who, len(targets), total_new, files, detail))
     return 0
+
+
+def _reason(e, hide):
+    """Why a room was skipped; without room ids or names when encrypting."""
+    text = str(e)
+    if not hide:
+        return text
+    if "not readable" in text:
+        return "not readable now: no message since KakaoTalk started"
+    return type(e).__name__
+
+
+def _compact_daily(store, data):
+    """Give free database space back about once a day."""
+    mark = os.path.join(data, "compact.stamp")
+    try:
+        if os.path.exists(mark) and time.time() - os.path.getmtime(mark) < 86400:
+            return
+        store.compact()
+        with open(mark, "w") as f:
+            f.write(str(int(time.time())))
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

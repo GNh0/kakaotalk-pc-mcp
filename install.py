@@ -194,8 +194,7 @@ def _sync_task(remove):
     if not os.path.isfile(pyw):
         pyw = sys.executable
     cli = os.path.join(HERE, "sync_cli.py")
-    log = os.path.join(HERE, "data", "sync.log")
-    os.makedirs(os.path.dirname(log), exist_ok=True)
+    log = os.path.join(_data_dir(), "sync.log")
     tr = '"%s" "%s" --quiet --log "%s"' % (pyw, cli, log)
     r = subprocess.run(["schtasks", "/create", "/tn", TASK, "/sc", "minute",
                         "/mo", "3", "/tr", tr, "/f"],
@@ -203,6 +202,30 @@ def _sync_task(remove):
     if r.returncode != 0:
         return "%s: failed (%s)" % (TASK, (r.stderr or r.stdout).strip())
     return "%s: every 3 minutes while you are logged in; log %s" % (TASK, log)
+
+
+def _refresh_task():
+    """An existing task is re-made so it points at this folder and the
+    current data folder; a task the user disabled stays disabled."""
+    import subprocess
+    r = subprocess.run(["schtasks", "/query", "/tn", TASK], capture_output=True)
+    if r.returncode != 0:
+        return None
+    sys.path.insert(0, HERE)
+    from kakao.task import scheduled_capture_on
+    was_on = scheduled_capture_on()
+    msg = _sync_task(False)
+    if not was_on:
+        subprocess.run(["schtasks", "/change", "/tn", TASK, "/disable"],
+                       capture_output=True)
+        msg += " (kept disabled)"
+    return msg
+
+
+def _data_dir():
+    sys.path.insert(0, HERE)
+    from kakao import paths
+    return paths.data_dir()
 
 
 # --------------------------------------------------------------------------
@@ -222,6 +245,24 @@ def _status():
             present = ("[mcp_servers.%s]" % NAME) in txt
         lines.append("%-12s %s" % (label, "registered" if present else "-"))
     return "\n".join(lines)
+
+
+def _settings_first_run():
+    """First install, or update from an older version: write the default
+    settings, and bring saved logs into the current format (older versions'
+    files are imported, checked and set aside)."""
+    data = _data_dir()
+    from kakao.store import Accounts
+    acc = Accounts(data)
+    first = not acc.has_settings()
+    acc.ensure_settings()
+    stores = acc.all_stores()          # opening a store imports/converts it
+    out = "data   : %s\nsettings: %s (%s)" % (
+        data, "created" if first else "kept",
+        "logs encrypted" if acc.settings()["encrypt_logs"] else "logs plain text")
+    if stores:
+        out += ", %d account store(s) ready" % len(stores)
+    return out
 
 
 def _doctor():
@@ -276,12 +317,43 @@ def _doctor():
         line(ud is not None, "KakaoTalk user folder found", "log in to KakaoTalk once")
         if ud:
             key = os.path.basename(os.path.normpath(ud))
-            line(Accounts(os.path.join(HERE, "data")).is_registered(key),
+            line(Accounts(_data_dir()).is_registered(key),
                  "logged-in account registered",
                  "only if it is the user's OWN account: after restart, call the "
                  "register_account tool")
     except Exception as e:
         line(False, "engine import", str(e))
+    try:
+        from kakao import paths
+        acc = Accounts(_data_dir())
+        st = acc.settings()
+        print("INFO data folder: %s" % acc.base)
+        print("INFO logs: %s; attachments: %s" % (
+            "encrypted" if st["encrypt_logs"] else "plain text",
+            {True: "saved (%s, up to %d MB)" % (", ".join(st["attachment_types"]),
+                                                st["max_attachment_mb"]),
+             False: "not saved",
+             None: "not chosen yet (ask the user once, then the settings tool)"}
+            [st["save_attachments"]]))
+        left = paths.legacy_leftovers()
+        line(not left, "no data left in the old folder",
+             "restart the AI apps (an old server may still write to %s), then "
+             "python install.py add" % left)
+        try:
+            stores = acc.all_stores()
+            line(True, "saved logs open with this Windows user's key")
+            bad_rows = 0
+            for _k, store in stores:
+                with store._db() as con:
+                    bad_rows += con.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+            if bad_rows:
+                print("INFO %d unreadable old log line(s) kept aside (quarantine)" % bad_rows)
+        except Exception as e:
+            line(False, "saved logs open with this Windows user's key",
+                 "%s -- if Windows was reinstalled or this is another PC, restore the "
+                 "key with the restore_key tool and its recovery file" % e)
+    except Exception as e:
+        line(False, "settings", str(e))
     from kakao.task import scheduled_capture_on
     print("INFO scheduled capture (%s): %s" % (TASK, "on" if scheduled_capture_on() else
                                                "off (optional, only if the user asks: "
@@ -313,6 +385,11 @@ def main(argv=None):
     print(_codex_add(remove))
     print(_json_add(AGY, remove))
     print(_skill(remove))
+    if not remove:
+        print(_settings_first_run())
+        t = _refresh_task()
+        if t:
+            print(t)
     print("Done. Restart open Claude / Codex / Antigravity sessions to apply.")
     return 0
 

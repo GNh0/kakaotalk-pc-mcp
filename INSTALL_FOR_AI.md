@@ -16,8 +16,10 @@ confirming that a KakaoTalk account is their own.
 - Copy every file from the new package into the install folder, overwriting.
 - Older packages had `register.py` instead of `install.py`. If one is left in
   the install folder, delete it after copying (same tool, renamed).
-- **Never delete or overwrite the install folder's `data\` directory** — it
-  holds the user's registered accounts, watchlists and chat logs.
+- Saved chats live in `%LOCALAPPDATA%\kakaotalk-pc-mcp`, outside the install
+  folder. Older versions kept them in the install folder's `data\`; **never
+  delete or overwrite that folder** — `install.py add` moves it to the new
+  place and checks every message.
 
 ## 3. Install and register (run inside the install folder)
 ```
@@ -31,6 +33,9 @@ and installs/updates the `kakaotalk` skill. Fix every `FAIL` line from
 "logged-in account registered" line for now (step 5).
 If the user wants rooms recorded automatically every 3 minutes, also run
 `python install.py sync-on` (ask first; it creates a Windows scheduled task).
+
+If the user wants their encrypted logs to survive a Windows reinstall,
+offer a key recovery file after restart (the `backup_key` tool).
 
 ## 4. Restart (user)
 Tell the user to fully quit and reopen Claude Code / Codex / Antigravity.

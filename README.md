@@ -68,7 +68,7 @@ Config locations touched (only the `kakaotalk` entry, each backed up first):
 | `read_room(room, limit=30)` | recent messages (room = id or name substring) |
 | `search_room(room, keyword, sender, limit=50)` | search within a room |
 | `new_messages(since, room="")` | messages after a unix time, for polling |
-| `download_attachment(room, log_id, save_dir="")` | save an image/video/file |
+| `download_attachment(room, log_id, save_dir="")` | save an image/video/file under a readable name (saved copy first, else the live link) |
 | `register_account(label="")` | allow the logged-in account to be read and logged (own accounts only) |
 | `unregister_account()` | stop reading/logging the logged-in account |
 | `label_account(label)` | rename the logged-in account (default: its profile nickname) |
@@ -76,6 +76,10 @@ Config locations touched (only the `kakaotalk` entry, each backed up first):
 | `sync(rooms="")` | capture new messages of tracked rooms into the logs now |
 | `list_tracked()` | tracked rooms of every registered account, with counts |
 | `read_log(room, limit, account, keyword, sender, since, until)` | read/search a saved log (works with KakaoTalk closed) |
+| `export_log(room, save_dir="")` | a readable .txt of a saved room plus its saved attachments |
+| `settings(encrypt_logs, save_attachments, attachment_types, max_attachment_mb, room)` | how logs and attachments are kept |
+| `usage()` | disk used per account, room and attachment type |
+| `backup_key(save_path, password)` / `restore_key(path, password)` | password-protected recovery file for the log key |
 
 Capture is on demand by default: `read_log` saves a room and captures its new
 messages when you read it. Continuous recording is opt-in: only rooms marked
@@ -84,8 +88,9 @@ watcher, and the scheduled task itself is off until you run `sync-on`.
 
 Captures never skip messages: after the first capture (which starts from a
 room's latest 1000 messages) everything since the last capture is taken,
-oldest first, page by page. Writes are serialized with a lock file, so the
-scheduled task, several servers and the watcher can run at once.
+oldest first, page by page. Each account's log is one SQLite database (WAL,
+short write transactions), so the scheduled task, several servers and the
+watcher can write at once.
 
 The first call pays a ~30s memory scan; keys are then cached for the session
 and later calls are fast.
@@ -119,15 +124,8 @@ Only **registered** accounts are read. Log in with your own account and call
 PC with an unregistered account, the tools refuse, and `sync_cli.py` and the
 watcher read and log nothing until a registered account is back.
 
-Each registered account has its own folder, so logs never mix, even for a room
-both accounts are in:
-
-```
-data/accounts.json                      names + registration
-data/accounts/<account>/watchlist.json  that account's tracked rooms
-data/accounts/<account>/state.json
-data/accounts/<account>/logs/<room_id>.jsonl
-```
+Each registered account has its own folder and database, so logs never mix,
+even for a room both accounts are in. See [Storage](#storage).
 
 The server, watcher and `sync_cli.py` follow whichever account is logged in
 (the most recently active KakaoTalk user folder). An account shows as its
@@ -136,21 +134,53 @@ same nickname show as `name` and `name(2)`. `read_log`, `untrack` and
 `list_tracked` work across registered accounts; pass `account=` when a room
 is tracked under more than one.
 
+## Storage
+
+Saved logs live in `%LOCALAPPDATA%\kakaotalk-pc-mcp` (override with the
+`KAKAOTALK_MCP_DATA` environment variable), outside the program folder, so
+sharing the program folder never shares chats. Older versions' `data` folder
+is moved there by `install.py add`, imported and checked message by message.
+
+```
+settings.json                   settings (no chat data)
+key.dpapi                       log key, protected by Windows for this user
+accounts.enc | accounts.json    registered accounts
+accounts/<random>/store.db      one SQLite database per account
+accounts/<random>/files/        encrypted attachments (random names)
+readable/<account>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachments/
+```
+
+- **Encrypted (default):** message text, room and account names, and
+  attachments are sealed with AES-256-GCM under a key protected by Windows
+  (DPAPI) for the current user. Message times and sizes stay in clear for
+  range queries and usage reports. A new Windows install or another PC cannot
+  open the logs without the key: make a recovery file with `backup_key`.
+- **Plain:** the database keeps readable rows, and each room also gets
+  monthly `.jsonl` files and its attachments under their original names.
+  Switching modes converts everything already saved, room by room; an
+  interrupted switch resumes on the next start.
+- **Attachments** (asked once at first use; recommended: images and files up
+  to 25 MB, videos off) are saved right after capture, because KakaoTalk's
+  links expire (images in about 3 days). Each download is checked against the
+  size and SHA-1 KakaoTalk declared for it, so two files with the same name
+  are always kept and told apart. Nothing is deleted automatically; `usage`
+  shows what takes space.
+
 ## Privacy
 
 Read-only; it never sends messages, and nothing is uploaded anywhere.
 Live reads decrypt in memory; when a temporary SQLite file is needed it is
-written to the OS temp dir and deleted right after the query. **Tracked rooms
-are saved as plain-text JSONL** under `data/accounts/<account>/logs/` and kept
-until you delete them (unregistering an account keeps its logs). Delete the
-`data` folder to remove everything, and never share the project folder with
-`data` inside — share the release zip or this repository instead.
+written to the OS temp dir and deleted right after the query. Saved logs are
+kept until you delete them (unregistering an account keeps its logs); delete
+the data folder above to remove everything. `export_log` and plain mode write
+readable copies — protect them like the chats themselves.
 
 ## Limitations
 
 - KakaoTalk must be running and logged in.
 - Only rooms active this session are readable (others have no key in memory).
-- Attachment urls expire, so old media may no longer download.
+- Attachment urls expire, so media that was not saved in time can no longer
+  be downloaded.
 - Tested on KakaoTalk for Windows 26.10.x; a future client may change the
   key scheme.
 
@@ -166,8 +196,8 @@ until you delete them (unregistering an account keeps its logs). Delete the
 - It works by reading the KakaoTalk client's local data, which may conflict
   with KakaoTalk's terms of service. You decide whether to use it and bear
   the responsibility for doing so.
-- Captured logs are plain text on your disk; protect them like the chats
-  themselves.
+- Saved logs are encrypted by default, but plain mode and exports are
+  readable files; protect them like the chats themselves.
 - Provided "as is", without warranty of any kind (see LICENSE).
 
 ## License

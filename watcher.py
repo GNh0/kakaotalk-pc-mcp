@@ -34,10 +34,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from kakao import engine
+from kakao import engine, paths
 from kakao.store import Accounts
 
-ACC = Accounts(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+ACC = Accounts(paths.data_dir())
 
 
 def _emit(obj, out_file):
@@ -165,6 +165,12 @@ def main(argv=None):
                 continue
             if not new:
                 continue
+            if any(m.get("attachment") for m in new):
+                try:                      # links expire within days
+                    store.fetch_attachments(rid, engine.fetch_to_file)
+                except Exception as e:
+                    _emit({"event": "attachment_error", "room_id": rid,
+                           "reason": str(e)}, out_file)
             name = session.room_name(rid)
             for m in new:
                 rec = ACC.label_message(m, session.account)

@@ -60,7 +60,10 @@ Live reads (the logged-in, registered account):
   omit `room` to sweep every readable room. Rooms that could not be read are
   listed under `skipped` — report them, don't treat them as "no messages".
 - `download_attachment(room, log_id, save_dir="")` — save a message's
-  image/video/file locally; works only while the CDN url is fresh.
+  image/video/file into a folder under a readable name. Uses the saved copy
+  when there is one (works after the link expired and with KakaoTalk
+  closed); otherwise only while KakaoTalk's link is fresh (images expire in
+  about 3 days).
 
 Saved logs (kept per account; work even when KakaoTalk is closed):
 - `track(room, auto=True)` / `untrack(room, account="")` — mark a room for
@@ -72,6 +75,22 @@ Saved logs (kept per account; work even when KakaoTalk is closed):
   one account, pass `account` (its name).
 - `list_tracked()` — saved rooms of every registered account, with `auto`
   and counts.
+- `export_log(room, save_dir="")` — a readable .txt copy of a saved room plus
+  its saved attachments, for when the user wants a plain copy.
+
+How logs are kept (change only when the user asks or answers):
+- `settings(...)` — `encrypt_logs` on (default; only this Windows user can
+  open the logs) or off (readable files); `save_attachments` on/off,
+  `attachment_types` (image, file, video), `max_attachment_mb`; with `room`,
+  attachments on/off for that one room.
+- When a result carries `setup_question`, ask the user that question once in
+  your reply and apply their answer with `settings`; don't decide for them.
+- `usage()` — disk used per account, room and attachment type. Nothing is
+  deleted automatically; to save space suggest narrowing what is kept.
+- `backup_key(save_path, password)` / `restore_key(path, password)` — a
+  recovery file for the log key, so encrypted logs survive a Windows
+  reinstall or a move to another PC. Ask the user for the password and
+  where to keep the file.
 
 Accounts:
 - `register_account(label="")`, `unregister_account()`, `label_account(label)`.
@@ -81,7 +100,7 @@ Accounts:
 
 - Each message has `author` (resolved name; "나" = the account owner),
   `sent_at_str`, `text`, `type`, `account`, and sometimes `attachment`
-  (kind + url). `type` 1 = text, 2 = image, 3 = video, 18 = file, 26 = reply,
+  (kind, url, file name; in saved logs `saved: true` when a copy is kept). `type` 1 = text, 2 = image, 3 = video, 18 = file, 26 = reply,
   0 = system/feed; feed/system `text` is raw JSON — summarize it, don't quote
   it verbatim.
 - To find a person's messages, pass their name as `sender`.

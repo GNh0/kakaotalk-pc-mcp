@@ -593,26 +593,66 @@ class KakaoSession:
 
     @staticmethod
     def _attachment(mtype, att):
-        """Extract attachment metadata (incl. download URL) for media types."""
+        """Extract attachment metadata (incl. download URL) for media types.
+        `sha1` and `size` are what KakaoTalk declared for the file, used to
+        check a download is exactly that file."""
         try:
             j = json.loads(att)
         except (ValueError, TypeError):
             return None
+
+        def num(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+
         # photo(2), video(3), file(18), multi-photo(27)
         if mtype == 2:
             return {"kind": "image", "url": j.get("url"),
                     "thumb": j.get("thumbnailUrl"),
-                    "w": j.get("w"), "h": j.get("h"), "size": j.get("s")}
+                    "w": j.get("w"), "h": j.get("h"), "size": num(j.get("s")),
+                    "sha1": j.get("cs")}
         if mtype == 3:
             return {"kind": "video", "url": j.get("url"),
-                    "w": j.get("w"), "h": j.get("h"), "size": j.get("s")}
+                    "w": j.get("w"), "h": j.get("h"), "size": num(j.get("s")),
+                    "sha1": j.get("cs")}
         if mtype == 18:
-            return {"kind": "file", "url": j.get("url"),
-                    "name": j.get("name"), "size": j.get("size") or j.get("s")}
+            return {"kind": "file", "url": j.get("url"), "name": j.get("name"),
+                    "size": num(j.get("size") or j.get("s")), "sha1": j.get("cs")}
         if mtype == 27:
             return {"kind": "images", "urls": j.get("imageUrls"),
-                    "thumbs": j.get("thumbnailUrls")}
+                    "thumbs": j.get("thumbnailUrls"),
+                    "sha1s": j.get("csl"), "sizes": [num(v) for v in j.get("sl") or []]}
         return None
+
+
+def fetch_to_file(url, dest_path, max_bytes=200 << 20, timeout=30):
+    """Stream an attachment from its signed CDN url (served plaintext; urls
+    expire) into dest_path. Returns (size, sha1_hex). Raises urllib's
+    HTTPError (with .code) on HTTP errors and ValueError when larger than
+    max_bytes (the partial file is removed)."""
+    import hashlib
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    h, size = hashlib.sha1(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, \
+                open(dest_path, "wb") as f:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError("attachment larger than %d MB" % (max_bytes >> 20))
+                h.update(chunk)
+                f.write(chunk)
+    except BaseException:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise
+    return size, h.hexdigest()
 
 
 def download_attachment(url, dest_path, timeout=30):

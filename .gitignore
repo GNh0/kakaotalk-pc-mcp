@@ -1,5 +1,9 @@
 # runtime data — never commit (watchlist, state, captured chat logs)
 data/
+data.moved-*/
+*.db
+*.dpapi
+*.ktrk
 
 # python
 __pycache__/
