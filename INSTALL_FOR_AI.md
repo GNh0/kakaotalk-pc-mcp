@@ -34,8 +34,8 @@ and installs/updates the `kakaotalk` skill. Fix every `FAIL` line from
 If the user wants rooms recorded automatically every 3 minutes, also run
 `python install.py sync-on` (ask first; it creates a Windows scheduled task).
 
-If the user wants their encrypted logs to survive a Windows reinstall,
-offer a key recovery file after restart (the `backup_key` tool).
+The first tool result after restart carries a one-time `setup_question`
+(attachments, and an optional key recovery file); ask it as given.
 
 ## 4. Restart (user)
 Tell the user to fully quit and reopen Claude Code / Codex / Antigravity.

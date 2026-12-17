@@ -87,10 +87,11 @@ How logs are kept (change only when the user asks or answers):
   your reply and apply their answer with `settings`; don't decide for them.
 - `usage()` — disk used per account, room and attachment type. Nothing is
   deleted automatically; to save space suggest narrowing what is kept.
-- `backup_key(save_path, password)` / `restore_key(path, password)` — a
-  recovery file for the log key, so encrypted logs survive a Windows
-  reinstall or a move to another PC. Ask the user for the password and
-  where to keep the file.
+- `backup_key(save_path, password="")` / `restore_key(path, password="")` —
+  a recovery file for the log key, made only when the user chooses one (no
+  file, a key file, or a password-protected file). It matters only for a
+  copy of the data folder kept elsewhere. Restoring needs one of the
+  file's accounts logged in to KakaoTalk.
 
 Accounts:
 - `register_account(label="")`, `unregister_account()`, `label_account(label)`.

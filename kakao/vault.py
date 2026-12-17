@@ -19,6 +19,7 @@ import ctypes
 import ctypes.wintypes as wt
 import hashlib
 import hmac
+import json
 import os
 import struct
 
@@ -28,7 +29,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 FILE_MAGIC = b"KTF1"
-RECOVERY_MAGIC = b"KTRK1"
+RECOVERY_MAGIC = b"KTRK1"          # 1.1.0: password only, no account list
+RECOVERY_MAGIC2 = b"KTRK2"
 CHUNK = 1 << 20
 _ENTROPY = b"kakaotalk-pc-mcp/v1"
 _NONCE = 12
@@ -190,28 +192,53 @@ class Vault:
         return AESGCM(self._master).decrypt(blob[:_NONCE], blob[_NONCE:], None).decode("utf-8")
 
     # -- recovery file ------------------------------------------------------
-    def export_recovery(self, password: str) -> bytes:
-        """The master key wrapped with `password` (scrypt + AES-GCM)."""
-        if len(password) < 8:
+    def export_recovery(self, password: str = "", accounts=()) -> bytes:
+        """A recovery file for the master key. With `password` the content
+        is wrapped (scrypt + AES-GCM); without one the file itself is the
+        key, so whoever holds it can open the logs. `accounts` (KakaoTalk
+        account ids) are recorded so restoring can require one of them to
+        be logged in (a guard against mix-ups, not a protection: the format
+        is public)."""
+        if password and len(password) < 8:
             raise ValueError("Use a password of at least 8 characters.")
         self.load()
+        payload = json.dumps({"key": self._master.hex(),
+                              "accounts": sorted(set(accounts))}).encode()
+        if not password:
+            return RECOVERY_MAGIC2 + b"\x00" + payload
         salt = os.urandom(16)
         k = Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(password.encode())
         nonce = os.urandom(_NONCE)
-        return RECOVERY_MAGIC + salt + nonce + AESGCM(k).encrypt(nonce, self._master,
-                                                                 RECOVERY_MAGIC)
+        return RECOVERY_MAGIC2 + b"\x01" + salt + nonce + AESGCM(k).encrypt(
+            nonce, payload, RECOVERY_MAGIC2)
 
     @staticmethod
-    def read_recovery(blob: bytes, password: str) -> bytes:
-        if not blob.startswith(RECOVERY_MAGIC):
-            raise ValueError("Not a recovery file.")
-        body = blob[len(RECOVERY_MAGIC):]
-        salt, nonce, ct = body[:16], body[16:16 + _NONCE], body[16 + _NONCE:]
-        k = Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(password.encode())
-        try:
-            return AESGCM(k).decrypt(nonce, ct, RECOVERY_MAGIC)
-        except Exception:
-            raise ValueError("Wrong password for this recovery file.")
+    def read_recovery(blob: bytes, password: str = ""):
+        """(master key, account ids or None) from a recovery file."""
+        def unwrap(body, aad):
+            if not password:
+                raise ValueError("This recovery file needs its password.")
+            salt, nonce, ct = body[:16], body[16:16 + _NONCE], body[16 + _NONCE:]
+            k = Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(password.encode())
+            try:
+                return AESGCM(k).decrypt(nonce, ct, aad)
+            except Exception:
+                raise ValueError("Wrong password for this recovery file.")
+
+        if blob.startswith(RECOVERY_MAGIC2):
+            mode, body = blob[len(RECOVERY_MAGIC2):][:1], blob[len(RECOVERY_MAGIC2) + 1:]
+            data = body if mode == b"\x00" else unwrap(body, RECOVERY_MAGIC2)
+            try:
+                d = json.loads(data)
+                master = bytes.fromhex(d["key"])
+            except Exception:
+                raise ValueError("The recovery file is damaged.")
+            if len(master) != 32:
+                raise ValueError("The recovery file is damaged.")
+            return master, d.get("accounts") or None
+        if blob.startswith(RECOVERY_MAGIC):            # made by version 1.1.0
+            return unwrap(blob[len(RECOVERY_MAGIC):], RECOVERY_MAGIC), None
+        raise ValueError("Not a recovery file.")
 
     def restore(self, master: bytes):
         """Install a recovered master key (only when none is present)."""

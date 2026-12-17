@@ -69,8 +69,14 @@ _SETUP_Q = ("First-time setting not chosen yet. Ask the user once whether to sav
             "them. Recommend images and files up to 25 MB each, videos off (videos "
             "take the most space). Then call settings(save_attachments='on' or "
             "'off'; attachment_types / max_attachment_mb if they want otherwise). "
-            "Saved logs are encrypted by default; also suggest making a key "
-            "recovery file once (backup_key) so the logs survive a Windows reinstall.")
+            "In the same question, let them choose about a recovery file for the "
+            "encryption key (saved logs are encrypted by default): none (default; "
+            "fine unless they keep a copy of the data folder elsewhere, since a "
+            "dead PC takes the logs with it anyway), a key file without password "
+            "(simple; whoever has the file can open the logs, so keep it apart "
+            "from any copy of them), or a password-protected file (safest; the "
+            "password passes through this chat). Make one only if they pick it "
+            "(backup_key).")
 
 
 def _with_setup(out):
@@ -456,13 +462,15 @@ def usage() -> dict:
 
 
 @mcp.tool()
-def backup_key(save_path: str, password: str) -> dict:
-    """Write a recovery file for the encryption key, protected by
-    `password` (at least 8 characters). Without it, encrypted logs are lost
-    if Windows is reinstalled or the logs move to another PC. Ask the user
-    for the password and where to keep the file (ideally off this PC, e.g. a
-    USB drive); the password passes through this chat, so it should be one
-    used nowhere else."""
+def backup_key(save_path: str, password: str = "") -> dict:
+    """Write a recovery file for the encryption key of the saved logs — only
+    when the user chose to. It matters only if they keep a copy of the data
+    folder elsewhere: after a Windows reinstall or on another PC, that copy
+    opens only with this file. Without `password` the file itself is the
+    key (whoever holds it can open the logs); with one (8+ characters, passes
+    through this chat) it is wrapped. Ask where to keep it — not next to a
+    copy of the logs. Restoring needs one of the accounts registered now to
+    be logged in to KakaoTalk."""
     _ACC.key_ready()
     path = save_path.strip()
     if not path:
@@ -471,17 +479,31 @@ def backup_key(save_path: str, password: str) -> dict:
         path = os.path.join(path, "kakaotalk-pc-mcp-key-recovery.ktrk")
     path = _unique(path)
     with open(path, "wb") as f:
-        f.write(_ACC.vault.export_recovery(password))
-    return {"file": path, "note": "Keep this file and its password; both are needed."}
+        f.write(_ACC.vault.export_recovery(password, _ACC.registered()))
+    return {"file": path, "password": bool(password),
+            "note": ("Keep this file and its password; both are needed." if password
+                     else "Whoever has this file can open the saved logs; keep it safe "
+                          "and apart from any copy of them.")}
 
 
 @mcp.tool()
-def restore_key(path: str, password: str) -> dict:
+def restore_key(path: str, password: str = "") -> dict:
     """Restore the encryption key from a recovery file made by backup_key
-    (after a Windows reinstall or on a new PC). Refuses if a key already
-    exists, so it never replaces a working key."""
+    (after a Windows reinstall or on another PC, with the data folder copied
+    back). KakaoTalk must be running and logged in with one of the accounts
+    the file was made for. Refuses if a key already exists, so it never
+    replaces a working key."""
     with open(path, "rb") as f:
-        master = _ACC.vault.read_recovery(f.read(), password)
+        master, accounts = _ACC.vault.read_recovery(f.read(), password)
+    if accounts:
+        ud = engine.find_user_dir() if engine.find_kakao_pid() is not None else None
+        if not ud:
+            raise RuntimeError("Start KakaoTalk and log in with your own account first; "
+                               "the recovery file restores only for the accounts it was "
+                               "made for.")
+        if os.path.basename(os.path.normpath(ud)) not in accounts:
+            raise RuntimeError("The logged-in KakaoTalk account is not one this recovery "
+                               "file was made for; nothing was restored.")
     _ACC.vault.restore(master)
     return {"restored": True, "accounts": [_ACC.label(k) for k in _ACC.registered()]}
 

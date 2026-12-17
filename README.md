@@ -79,7 +79,7 @@ Config locations touched (only the `kakaotalk` entry, each backed up first):
 | `export_log(room, save_dir="")` | a readable .txt of a saved room plus its saved attachments |
 | `settings(encrypt_logs, save_attachments, attachment_types, max_attachment_mb, room)` | how logs and attachments are kept |
 | `usage()` | disk used per account, room and attachment type |
-| `backup_key(save_path, password)` / `restore_key(path, password)` | password-protected recovery file for the log key |
+| `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional recovery file for the log key (key file, or password-protected) |
 
 Capture is on demand by default: `read_log` saves a room and captures its new
 messages when you read it. Continuous recording is opt-in: only rooms marked
@@ -154,7 +154,12 @@ readable/<account>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachments/
   attachments are sealed with AES-256-GCM under a key protected by Windows
   (DPAPI) for the current user. Message times and sizes stay in clear for
   range queries and usage reports. A new Windows install or another PC cannot
-  open the logs without the key: make a recovery file with `backup_key`.
+  open the logs without the key. If you keep a copy of the data folder
+  elsewhere, make a recovery file with `backup_key` (offered as a choice at
+  first setup: none, a key file, or a password-protected file) and keep it
+  apart from that copy. Restoring requires one of the accounts registered
+  when it was made to be logged in to KakaoTalk — a guard against mix-ups,
+  not a protection; the file itself is what must be kept safe.
 - **Plain:** the database keeps readable rows, and each room also gets
   monthly `.jsonl` files and its attachments under their original names.
   Switching modes converts everything already saved, room by room; an
