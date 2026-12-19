@@ -25,9 +25,9 @@ up the change.
 from __future__ import annotations
 
 import glob
+import io
 import json
 import os
-import re
 import shutil
 import sys
 import time
@@ -76,28 +76,28 @@ def _json_add(path, remove):
     return "%s: %s" % (os.path.basename(path), "removed" if remove else "registered")
 
 
-# TOML host (Codex) — targeted block edit, no TOML library
+# TOML host (Codex)
 def _codex_block():
     return ('[mcp_servers.%s]\n'
             'command = "%s"\n'
             'args = ["%s"]\n' % (NAME, PY, SERVER))
 
 
-_HEADER = re.compile(r'^\s*\[\[?[^\[\]]+\]\]?\s*(#.*)?$')
-_OURS = re.compile(r'^\s*\[mcp_servers\.%s(\.[^\]]+)?\]\s*(#.*)?$' % re.escape(NAME))
-
-
 def _codex_strip(text):
-    """Remove the [mcp_servers.kakaotalk] table (and its sub-tables), line by
-    line up to the next table header, so `args = [...]` values are kept out of
-    the header match."""
-    out, skip = [], False
-    for line in text.splitlines(keepends=True):
-        if _OURS.match(line):
-            skip = True
-            continue
-        if skip and _HEADER.match(line):
-            skip = False
+    """Remove only our table and its children, preserving other blocks verbatim."""
+    import tomllib
+    out, block, skip = [], [], False
+    for line in io.StringIO(text):
+        if line.lstrip().startswith("["):
+            try:
+                header = tomllib.loads(line)
+                tomllib.loads("".join(block))  # not inside a multiline string or array
+            except tomllib.TOMLDecodeError:
+                pass
+            else:
+                skip = NAME in header.get("mcp_servers", {})
+                block.clear()
+        block.append(line)
         if not skip:
             out.append(line)
     return "".join(out)
@@ -108,19 +108,26 @@ def _codex_add(remove):
         return "config.toml: not found (skipped)"
     with open(CODEX, encoding="utf-8") as f:
         text = f.read()
-    had = ("[mcp_servers.%s]" % NAME) in text
-    new = _codex_strip(text).rstrip() + "\n"
-    if not remove:
-        new = new + "\n" + _codex_block()
-    if new == text:
-        return "config.toml: no change"
-    try:   # never write a config Codex could not parse
+    try:
         import tomllib
-        tomllib.loads(new)
-    except ImportError:
-        pass
-    except Exception as e:
-        return "config.toml: NOT changed (result would be invalid TOML: %s)" % e
+        before = tomllib.loads(text)
+        new = _codex_strip(text).rstrip() + "\n"
+        if not remove:
+            new += "\n" + _codex_block()
+        if new == text:
+            return "config.toml: no change"
+        after = tomllib.loads(new)
+    except (ImportError, ValueError) as e:
+        return "config.toml: NOT changed (cannot verify TOML: %s)" % e
+    old = before.setdefault("mcp_servers", {})
+    updated = after.setdefault("mcp_servers", {})
+    if not isinstance(old, dict) or not isinstance(updated, dict):
+        return "config.toml: NOT changed (mcp_servers is not a table)"
+    had = NAME in old
+    old.pop(NAME, None)
+    updated.pop(NAME, None)
+    if before != after:
+        return "config.toml: NOT changed (unrelated settings would change)"
     _backup(CODEX)
     with open(CODEX, "w", encoding="utf-8") as f:
         f.write(new)
@@ -258,6 +265,13 @@ def _doctor():
 
     line(sys.version_info >= (3, 11), "Python %d.%d (3.11+ needed)" % sys.version_info[:2],
          "install Python 3.11 or newer and re-run with it")
+    try:
+        from sqlite3 import Connection
+        deserialize = callable(getattr(Connection, "deserialize", None))
+    except ImportError:
+        deserialize = False
+    line(deserialize, "sqlite3.Connection.deserialize",
+         "use Python 3.11+ built with SQLite deserialization support")
     for mod in ("cryptography", "numpy", "mcp"):
         try:
             __import__(mod)

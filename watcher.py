@@ -89,7 +89,10 @@ def main(argv=None):
         _emit({"event": "error", "message": "KakaoTalk is not running."}, out_file)
         return 1
 
+    failures = {}
+
     def setup(event):
+        failures.clear()
         store, rooms = _setup(session, args)
         mtimes = _mtimes(session.chat_dir, rooms) if store else {}
         _announce(session, store, rooms, out_file, event)
@@ -124,15 +127,26 @@ def main(argv=None):
                 _announce(session, store, rooms, out_file, "watchlist_changed")
 
         cur = _mtimes(session.chat_dir, rooms)
+        for rid in failures.keys() - cur.keys():
+            del failures[rid]
         changed = [rid for rid, mt in cur.items() if mt > mtimes.get(rid, 0) + 0.0005]
         for rid in changed:
+            reason, delay, due = failures.get(rid, (None, 0, 0))
+            if due and time.monotonic() < due:
+                cur[rid] = mtimes.get(rid, 0)
+                continue
+            new = []
             try:
-                new = store.capture(rid, session.fetcher(rid))
+                store.capture(rid, session.fetcher(rid), committed=new)
             except Exception as e:
                 cur[rid] = mtimes.get(rid, 0)
-                _emit({"event": "unreadable", "room_id": rid,
-                       "reason": str(e)}, out_file)
-                continue
+                delay = min(300, delay * 2 if delay else args.interval)
+                failures[rid] = str(e), delay, time.monotonic() + delay
+                if str(e) != reason:
+                    _emit({"event": "unreadable", "room_id": rid,
+                           "reason": str(e)}, out_file)
+            else:
+                failures.pop(rid, None)
             if not new:
                 continue
             if any(m.get("attachment") for m in new):

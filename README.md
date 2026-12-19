@@ -14,7 +14,8 @@ The installer can also add a small skill that guides the AI.
 
 ## Requirements
 
-- Windows, Python 3.11+ and the dependencies in `requirements.txt`.
+- Windows, Python 3.11+ with SQLite support for `sqlite3.Connection.deserialize`,
+  and the dependencies in `requirements.txt`.
   The current server imports `mcp.server.fastmcp` (present in MCP SDK 1.30,
   absent in 2.4). A successful `doctor` package check alone does not verify
   this import.
@@ -180,7 +181,7 @@ readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachme
 
 Read-only refers to KakaoTalk: no sending or marking messages read. The AI
 host receives plaintext results; check its data policy. Fetching attachments
-uses network requests. Live queries open decrypted SQLite images in memory.
+uses network requests. Live reads hold the room's entire decrypted database in memory.
 
 Removing the integration or unregistering an account does not erase logs.
 If you want to erase them, stop capture and close the clients before

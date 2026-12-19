@@ -15,7 +15,7 @@ except ImportError:
 
 from kakao import engine, paths
 from kakao.rooms import any_matches, matches, split_rooms
-from kakao.store import (FILE_TIME, KINDS, TIME_FORMAT, Accounts, _checksum, _ext,
+from kakao.store import (FILE_TIME, KINDS, TIME_FORMAT, Accounts, _checksum, _display_key, _ext,
                          _nice_name, _unique, _urls, safe_name)
 from kakao.task import scheduled_capture_on
 from kakao.vault import _write_key
@@ -390,13 +390,13 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
     if _ACC.settings().get("save_attachments") and change:
         # links expire: save what is still available right away
         saved = {}
-        for key in _ACC.registered():
+        for key, label in _ACC.registered_labels():
             st = _ACC.store(key, stores)
-            label = _ACC.label(key)
             for rid, name in st.watchlist().items():
                 r = _save_attachments(st, rid)
                 if r:
-                    saved["%s / %s" % (key, rid)] = dict(account=label, name=name, **r)
+                    title = _display_key(saved, f"{label} / {name}")
+                    saved[title] = dict(account=label, name=name, **r)
         out["attachments_saved_now"] = saved
     out["settings"] = _ACC.settings()
     return out
@@ -406,10 +406,10 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
 def usage() -> dict:
     """Show disk use by account, room and attachment type/year. Limit future copies via settings.
     Active logs stay; migration backups expire after 14 days."""
-    out = {"data_folder": _ACC.base, "accounts": {}}
-    for key in _ACC.registered():
-        out["accounts"][key] = dict(name=_ACC.label(key), **_ACC.store(key).usage())
-    return out
+    accounts = {}
+    for key, label in _ACC.registered_labels():
+        accounts[_display_key(accounts, label)] = dict(name=label, **_ACC.store(key).usage())
+    return {"data_folder": _ACC.base, "accounts": accounts}
 
 
 @mcp.tool()

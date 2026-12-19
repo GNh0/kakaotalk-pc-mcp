@@ -1,9 +1,11 @@
 import json
 import os
+import sqlite3
 import subprocess
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -59,6 +61,42 @@ def test_task_query(env, rc, xml, on):
     assert not task.scheduled_capture_on()
 
 
+@pytest.mark.parametrize("header", [
+    '[projects."C:/dev/[team]"]',
+    '[projects."a\u2028b"]',
+    "  [ projects . 'a] # [b' ]  # keep",
+    '[[ items . "x[y]" ]] # keep',
+    '[[items]]',
+])
+def test_codex_neighbors(env, header):
+    config = Path(env.install.CODEX)
+    assert config.is_relative_to(env.home)
+    config.parent.mkdir()
+    keep = header + '\nvalue = "kept"\n'
+    own = '[mcp_servers.kakaotalk]\nargs = ["old"]\n'
+    config.write_text(own + keep, encoding="utf-8")
+    assert "removed" in env.install._codex_add(True)
+    assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(keep)
+
+
+def test_codex_header_in_value(env):
+    keep = 'note = """\n[mcp_servers.kakaotalk]\n"""\n'
+    own = '[ mcp_servers . "kakaotalk" ] # server\nargs = [\n["x"]\n]\n'
+    assert env.install._codex_strip(keep + own) == keep
+
+
+@pytest.mark.parametrize("other", ["other = 1", "other = "])
+def test_codex_refuses_unsafe_edit(env, other):
+    config = Path(env.install.CODEX)
+    assert config.is_relative_to(env.home)
+    config.parent.mkdir()
+    original = other + '\n[mcp_servers.kakaotalk]\ncommand = "old"\n'
+    config.write_text(original, encoding="utf-8")
+    env.mp.setattr(env.install, "_codex_strip", lambda text: "")
+    assert "NOT changed" in env.install._codex_add(False)
+    assert config.read_text(encoding="utf-8") == original
+
+
 def test_install_hosts_and_doctor(env, capsys):
     inst = env.install
     user(env)
@@ -97,6 +135,13 @@ def test_install_hosts_and_doctor(env, capsys):
     for path in (inst.CLAUDE, inst.AGY):
         assert json.loads(Path(path).read_bytes()) == {"mcpServers": {"other": {}}}
     assert list(config.parent.glob("config.toml.bak-*"))
+
+
+def test_doctor_missing_deserialize(env, store, capsys):
+    user(env)
+    env.mp.setattr(sqlite3, "Connection", object)
+    assert env.install.main(["doctor"]) == 1
+    assert "FAIL sqlite3.Connection.deserialize" in capsys.readouterr().out
 
 
 def test_doctor_empty_args(env, capsys):
@@ -160,6 +205,17 @@ def test_doctor_leftover_backup(env, store, capsys):
     assert backup.is_dir()
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig", "utf-8"])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_task_settings(env, encoding, enabled):
+    xml = ('<Task xmlns="urn:example"><Triggers><TimeTrigger><Enabled>false</Enabled>'
+           '</TimeTrigger></Triggers><Settings><Enabled>%s</Enabled></Settings></Task>'
+           % str(enabled).lower())
+    env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode(encoding))
+    env.install._refresh_task()
+    assert ("/disable" in env.commands.call_args.args[0]) is not enabled
+
+
 def test_install_task_commands_and_disabled_refresh(env, capsys):
     env.commands.return_value = subprocess.CompletedProcess([], 0, b"<Enabled>false</Enabled>")
     assert env.install.main(["sync-on"]) == 0
@@ -211,38 +267,68 @@ def test_watcher_out_help(env, capsys):
         assert word in help_text
 
 
-@pytest.mark.parametrize("retry", [False, True])
-def test_watcher_one_cycle(env, capsys, retry):
+def watch_cycles(env, capsys, count, interval=1, changes=(1,)):
     chat = user(env)
     env.server.register_account("Nova")
     env.server.track("101")
+    ticks = iter(range(1, count + 1))
+    clock = SimpleNamespace(monotonic=lambda: clock.now * interval)
+
+    def step(seconds):
+        assert seconds == interval
+        clock.now = next(ticks)
+        if clock.now in changes:
+            os.utime(chat / "chatLogs_101.edb-wal", (START + 180 + clock.now,) * 2)
+
+    clock.sleep = step
+    env.mp.setattr(env.watcher, "time", clock)
+    with pytest.raises(StopIteration):
+        env.watcher.main(["--interval", str(interval)])
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+def test_watcher_partial_capture(env, store, capsys):
+    store.capture("101", lambda *_: [dict(log_id=0, sent_at=START)])
+    rows = [dict(log_id=i, sent_at=START + i) for i in range(1, 1002)]
+    fetch = Mock(side_effect=[rows[:1000], OSError("busy"), rows[998:]])
+    env.mp.setattr(env.engine.KakaoSession, "fetcher", lambda *_: fetch)
+    events = watch_cycles(env, capsys, 2)
+    assert store.log_count("101") == 1002
+    assert [e["log_id"] for e in events if e["event"] == "message"] == list(range(1, 1002))
+    assert [e["reason"] for e in events if e["event"] == "unreadable"] == ["busy"]
+
+
+def test_watcher_backoff(env, capsys):
+    attempts = []
+
+    def capture(*args, **kwargs):
+        now = env.watcher.time.now
+        attempts.append(now)
+        if now == 8:
+            return []
+        raise OSError("locked" if now == 4 else "busy")
+
+    env.mp.setattr(env.store.Store, "capture", capture)
+    events = watch_cycles(env, capsys, 10, changes=(1, 9))
+    assert attempts == [1, 2, 4, 8, 9, 10]
+    assert [e["reason"] for e in events if e["event"] == "unreadable"] == [
+        "busy", "locked", "busy"]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_watcher_one_cycle(env, capsys, retry):
     env.server.settings(save_attachments="on")
-    ticks = []
     if retry:
         capture = env.store.Store.capture
 
-        def fail_once(*args):
-            if len(ticks) == 1:
+        def fail_once(*args, **kwargs):
+            if env.watcher.time.now == 1:
                 raise OSError("busy")
-            return capture(*args)
+            return capture(*args, **kwargs)
 
         env.mp.setattr(env.store.Store, "capture", fail_once)
 
-    class Done(Exception):
-        pass
-
-    def step(seconds):
-        if len(ticks) == 1 + retry:
-            raise Done
-        ticks.append(seconds)
-        if len(ticks) == 1:
-            os.utime(chat / "chatLogs_101.edb-wal", (START + 180,) * 2)
-
-    env.mp.setattr(env.watcher, "time", SimpleNamespace(sleep=step))
-    with pytest.raises(Done):
-        env.watcher.main(["--interval", "0.2"])
-    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert ticks == [0.2] * (1 + retry)
+    events = watch_cycles(env, capsys, 1 + retry, interval=0.2)
     assert events[0]["event"] == "watching" and events[0]["rooms"] == ["101"]
     if retry:
         assert events.pop(1)["event"] == "unreadable"

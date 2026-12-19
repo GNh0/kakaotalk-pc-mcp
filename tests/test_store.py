@@ -315,6 +315,16 @@ def test_recover_wrong_key(env, store, encrypted):
         s.restore_key(str(bad))
 
 
+def test_unnamed_account_keys(env):
+    env.acc.set_registered("aurora")
+    st = env.acc.store("aurora")
+    st.track("101", "Moon")
+    st.capture("101", source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
+    accounts = env.server.usage()["accounts"]
+    saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
+    assert accounts and saved and "aurora" not in json.dumps([accounts, saved])
+
+
 def test_duplicate_names(env, store):
     for key, label in [("orbit-a", "Luna"), ("orbit-b", "Luna"), ("orbit-c", "Luna(2)")]:
         env.acc.set_registered(key)
@@ -324,12 +334,14 @@ def test_duplicate_names(env, store):
             st.track(room, "Moon")
             st.capture(room, source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
     accounts = env.server.usage()["accounts"]
-    assert len(accounts) == 3
-    assert accounts["orbit-a"]["name"] == "Luna"
-    rooms = accounts["orbit-a"]["rooms"]
-    assert rooms["101"]["name"] == rooms["102"]["name"] == "Moon"
+    assert list(accounts) == ["Luna", "Luna(2)", "Luna(2) (2)"]
+    assert accounts["Luna"]["name"] == "Luna"
+    rooms = accounts["Luna"]["rooms"]
+    assert rooms["Moon"]["name"] == rooms["Moon (2)"]["name"] == "Moon"
     saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
-    assert len(saved) == 6
+    assert list(saved) == ["Luna / Moon", "Luna / Moon (2)", "Luna(2) / Moon",
+                           "Luna(2) / Moon (2)", "Luna(2) / Moon (3)", "Luna(2) / Moon (4)"]
+    assert saved["Luna / Moon (2)"]["account"] == "Luna"
 
 
 def test_wider_policy(env, store):
