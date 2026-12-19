@@ -25,6 +25,10 @@ _ACC = Accounts(paths.data_dir())
 
 _lock = threading.Lock()
 _session = None
+_setup_sent = False
+_NOT_REGISTERED = ("Account not registered. Ask the user if the logged-in account is theirs. "
+                   "Call register_account only after they confirm.")
+_STOPPED = "KakaoTalk is not running. Ask the user to start it and log in, then retry."
 
 
 def _get_session(require_registered=True):
@@ -33,36 +37,35 @@ def _get_session(require_registered=True):
         pid = engine.find_kakao_pid()
         if pid is None:
             _session = None
-            raise RuntimeError(
-                "KakaoTalk is not running. Start and log in to KakaoTalk, then retry.")
+            raise RuntimeError(_STOPPED)
         s = _session = engine.current_session(pid, _session)
     registered = _ACC.check_session(s)
     if require_registered and not registered:
-        raise RuntimeError(
-            "The logged-in KakaoTalk account is not registered, so it is not read "
-            "or logged. If it is your own account, call register_account().")
+        raise RuntimeError(_NOT_REGISTERED)
     return s
 
 
-_SETUP_Q = ("First-time setting not chosen yet. Ask the user once whether to save "
-            "attachments together with the chat logs: KakaoTalk's links expire "
-            "(images within about 3 days), so a saved copy is the only way to keep "
-            "them. Recommend images and files up to 25 MB each, videos off (videos "
-            "take the most space). Then call settings(save_attachments='on' or "
-            "'off'; attachment_types / max_attachment_mb if they want otherwise). "
-            "In the same question, let them choose about a recovery file for the "
-            "encryption key (saved logs are encrypted by default): none (default; "
-            "fine unless they keep a copy of the data folder elsewhere, since a "
-            "dead PC takes the logs with it anyway), a key file without password "
-            "(simple; whoever has the file can open the logs, so keep it apart "
-            "from any copy of them), or a password-protected file (safest; the "
-            "password passes through this chat). Make one only if they pick it "
-            "(backup_key).")
+_SETUP_Q = ("First-time settings are not chosen. Ask the user once, in one question: "
+            "1) Save attachments with the logs? KakaoTalk's links expire (images in about "
+            "3 days), so a saved copy is the only way to keep them. Recommend images and "
+            "files up to 25 MB each and videos off (videos take the most space). Apply with "
+            "settings(save_attachments='on' or 'off', plus attachment_types or "
+            "max_attachment_mb for other limits). 2) A recovery file for the log key? None "
+            "(default; enough unless they keep a copy of the data folder elsewhere), a key "
+            "file (whoever holds it can open the logs; keep it apart from any copy of them) "
+            "or a password-protected file (safest; the password passes through this chat). "
+            "Make one with backup_key only if they pick it.")
 
 
 def _with_setup(out):
-    if _ACC.settings().get("save_attachments") is None:
-        out["setup_question"] = _SETUP_Q
+    global _setup_sent
+    with _lock:
+        if _setup_sent:
+            return out
+        current = out.get("settings") or _ACC.settings()
+        if current.get("save_attachments") is None:
+            out["setup_question"] = _SETUP_Q
+            _setup_sent = True
     return out
 
 
@@ -92,9 +95,9 @@ def _resolve_room(s, query):
             return hits[0][0]
         if hits:
             names = _room_names(hits)
-            raise RuntimeError("Ambiguous room '%s'. Matches: %s" % (query, names))
+            raise RuntimeError("Ambiguous room '%s'. Choose an ID: %s" % (query, names))
     raise RuntimeError(
-        "No readable room matches '%s'. Use list_rooms to see what is readable now."
+        "No readable match for '%s'. Check list_rooms or ask the user to open the room."
         % query)
 
 
@@ -121,40 +124,37 @@ def _filter(keyword, sender):
 
 @mcp.tool()
 def status() -> dict:
-    """Report whether KakaoTalk is running, which account is logged in, whether
-    it is registered, how many rooms are readable now, and whether scheduled
-    automatic capture is on."""
+    """Check app, account, registration, scheduled capture and readable room count.
+    setup_pending means the user hasn't answered yet."""
+    current = _ACC.settings()
+    pending = {"setup_pending": True} if current.get("save_attachments") is None else {}
     pid = engine.find_kakao_pid()
     if pid is None:
-        return {"running": False,
-                "message": "KakaoTalk is not running. Start and log in, then retry."}
+        return {"running": False, "message": _STOPPED, **pending}
     s = _get_session(require_registered=False)
     out = {
         "running": True,
         "pid": pid,
         "account": _ACC.label(s.account),
         "registered": _ACC.is_registered(s.account),
+        **pending,
     }
     out["auto_capture_running"] = scheduled_capture_on()
     if out["registered"]:
         out["readable_room_count"] = len(s.readable_rooms())
-        out["note"] = ("A room is readable once it has been active this session. "
-                       "Rooms not listed have no key in memory yet.")
+        out["note"] = "For missing rooms, ask the user to open them or wait for a message."
     else:
-        out["note"] = ("This account is not registered, so nothing is read or "
-                       "logged. Call register_account() only if it is your own.")
+        out["note"] = _NOT_REGISTERED
         return out
-    out["settings"] = _ACC.settings()
+    out["settings"] = current
     out["data_folder"] = _ACC.base
     return _with_setup(out)
 
 
 @mcp.tool()
 def register_account(label: str = "") -> dict:
-    """Register the currently logged-in KakaoTalk account so it can be read and
-    logged. Only register your own accounts. Each registered account keeps its
-    own watchlist and logs. `label` optionally names it (default: its profile
-    nickname)."""
+    """Enable reading and logging only after the user confirms the logged-in account is theirs.
+    Optional label overrides the profile nickname when known."""
     s = _get_session(require_registered=False)
     _ACC.note(s.account, s.own_name())
     _ACC.set_registered(s.account, True)
@@ -165,8 +165,7 @@ def register_account(label: str = "") -> dict:
 
 @mcp.tool()
 def unregister_account() -> dict:
-    """Stop reading and logging the currently logged-in account. Its existing
-    logs are kept on disk but no longer shown."""
+    """Stop reading and logging the current account. Hide but keep its logs."""
     s = _get_session(require_registered=False)
     _ACC.set_registered(s.account, False)
     return {"account": _ACC.label(s.account), "registered": False}
@@ -174,11 +173,10 @@ def unregister_account() -> dict:
 
 @mcp.tool()
 def label_account(label: str) -> dict:
-    """Rename the currently logged-in (registered) account, e.g. "회사".
-    By default an account shows as its profile nickname."""
+    """Rename the current registered account with a nonblank label."""
     label = label.strip()
     if not label:
-        raise RuntimeError("label is empty")
+        raise RuntimeError("Provide a nonblank label.")
     s = _get_session()
     _ACC.set_label(s.account, label)
     return {"account": label}
@@ -186,12 +184,7 @@ def label_account(label: str) -> dict:
 
 @mcp.tool()
 def list_rooms() -> list:
-    """List the chat rooms that can be read right now (their keys are resident
-    in KakaoTalk's memory), most recently active first.
-
-    Returns room_id, name, and last_active time. Reading a room does NOT open
-    it or mark it read.
-    """
+    """List readable rooms by last_active, newest first, with room_id and name."""
     s = _get_session()
     return [{"room_id": r["room_id"], "name": r["name"], "last_active": _fmt_time(r["mtime"])}
             for r in s.readable_rooms()]
@@ -199,12 +192,7 @@ def list_rooms() -> list:
 
 @mcp.tool()
 def read_room(room: str, limit: int = 30) -> dict:
-    """Read the most recent messages from a room.
-
-    `room` may be the room_id or part of the room name (as shown by list_rooms).
-    Returns messages oldest-to-newest with sender name, time, text, and any
-    attachment metadata (image/video/file with a download url).
-    """
+    """Read recent messages and media details oldest first. Use room ID or partial name; limit 1-300."""
     s = _get_session()
     rid = _resolve_room(s, room)
     msgs = s.messages(rid, limit=max(1, min(int(limit), 300)))
@@ -214,11 +202,8 @@ def read_room(room: str, limit: int = 30) -> dict:
 @mcp.tool()
 def search_room(room: str, keyword: str = "", sender: str = "",
                 limit: int = 50) -> dict:
-    """Search a room's recent messages by keyword and/or sender name.
-
-    `room` is a room_id or name substring. `keyword` matches message text
-    (case-insensitive). `sender` matches the sender's display name.
-    """
+    """Search the last 2,000 messages in room (ID or partial name) by keyword in text and/or sender
+    in display name, ignoring case. Return latest hits (limit 1-300)."""
     s = _get_session()
     rid = _resolve_room(s, room)
     pool = s.messages(rid, limit=2000)
@@ -229,11 +214,8 @@ def search_room(room: str, keyword: str = "", sender: str = "",
 
 @mcp.tool()
 def new_messages(since: int, room: str = "") -> dict:
-    """Return messages newer than the `since` unix timestamp.
-
-    Without `room`, scans every readable room and returns only those with new
-    messages — use this to poll for incoming chats. With `room`, limits to one.
-    """
+    """Poll after since (Unix seconds) in room (ID or partial name) or all readable rooms.
+    Return up to 200 newest per room with activity. Report skipped rooms as failed, not empty."""
     s = _get_session()
     result = []
     if room:
@@ -266,12 +248,12 @@ def new_messages(since: int, room: str = "") -> dict:
 @mcp.tool()
 def download_attachment(room: str, log_id: int, save_dir: str = "",
                         account: str = "") -> dict:
-    """Save a message's image/video/file into a folder under a readable name
-    (files keep their original name). Uses the saved copy when there is one —
-    that works after the link expired and with KakaoTalk closed. Otherwise
-    downloads from KakaoTalk's link, which expires within days.
-    `room` is a room_id or name, `log_id` comes from read_log/read_room.
-    Default folder: Downloads/kakao_media."""
+    """Save a message's image, video or file unencrypted under a readable name in save_dir
+    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from
+    read_room or read_log. Uses a saved copy when there is one (works after the link expired
+    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the
+    live link of that message among the logged-in account's latest 2,000 messages while the
+    link is valid, up to 200 MB per file. Returns the saved paths."""
     save_dir = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
                                         "kakao_media")
     hit = _one_tracked(room, account)
@@ -290,13 +272,13 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
             target = m
             break
     if not target:
-        raise RuntimeError("log_id %s not found in room %s" % (log_id, rid))
+        raise RuntimeError("No log_id %s in room %s's latest 2,000. Check the ID." % (log_id, rid))
     att = target.get("attachment")
     if not att:
-        raise RuntimeError("Message %s has no downloadable attachment." % log_id)
+        raise RuntimeError("No attachment on message %s. Check log_id." % log_id)
     urls = _urls(att)
     if not urls:
-        raise RuntimeError("Attachment has no link (type=%s)." % target.get("type"))
+        raise RuntimeError("No link (type=%s) or saved copy. Check log_id." % target.get("type"))
     os.makedirs(save_dir, exist_ok=True)
     paths = []
     stamp = datetime.datetime.fromtimestamp(int(target.get("sent_at") or 0)) \
@@ -308,14 +290,12 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
         except Exception as e:
             code = getattr(e, "code", None)
             if code in (403, 404, 410):
-                raise RuntimeError("The link has expired (HTTP %s) and no copy was "
-                                   "saved, so this attachment cannot be retrieved." % code)
+                raise RuntimeError("Link expired or unavailable (HTTP %s); no saved copy." % code)
             raise
         want = _checksum(att, i)
         if want and str(want).lower() != sha:
             os.remove(tmp)
-            raise RuntimeError("The download does not match KakaoTalk's checksum; "
-                               "try again.")
+            raise RuntimeError("Download checksum mismatch; retry.")
         meta = att
         if not (att.get("kind") == "file" and att.get("name")):
             with open(tmp, "rb") as f:
@@ -337,34 +317,29 @@ def _flag(value, name, allow_default=False):
         return False
     if allow_default and v == "default":
         return "default"
-    raise RuntimeError("%s must be 'on' or 'off'%s." % (
-        name, " (or 'default')" if allow_default else ""))
+    raise RuntimeError("%s: use on/off%s." % (
+        name, " or default" if allow_default else ""))
 
 
 @mcp.tool()
 def settings(encrypt_logs: str = "", save_attachments: str = "",
              attachment_types: str | list[str] = "", max_attachment_mb: int = 0,
              room: str = "", account: str = "") -> dict:
-    """Show or change how saved logs are kept (empty = leave as is). Change
-    these only when the user asks or answers the one-time setup question.
-
-    `encrypt_logs`: 'on' (default) keeps logs and saved attachments encrypted
-    with a key only this Windows user can open; 'off' keeps a readable copy
-    (monthly .jsonl files and attachments under their own names). Switching
-    converts everything already saved.
-    `save_attachments`: 'on' keeps copies of attachments when messages are
-    logged (links expire within days); 'off' keeps only the messages. With
-    `room` it applies to that saved room only ('default' = follow the
-    general setting).
-    `attachment_types`: comma list of image, file, video.
-    `max_attachment_mb`: larger attachments are skipped (not deleted later).
-    """
+    """Show or change settings only on user request or answer. Omit to keep values.
+    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts all logs and files
+    (on, the default: only this Windows user can open them; off: a readable database, monthly
+    JSONL files and files under their own names). save_attachments turns attachment copies
+    on or off and can fetch older media now. With room (a saved room's ID or part of its name,
+    optional account) only save_attachments applies, to that room; 'default' follows the
+    general setting.
+    Globally, attachment_types accepts image, file, video as an array or comma/space list.
+    Positive max_attachment_mb skips larger files."""
     out = {}
     att = _flag(save_attachments, "save_attachments", allow_default=bool(room))
     if room.strip():
         hit = _one_tracked(room, account)
         if not hit:
-            raise RuntimeError("'%s' is not a saved room; read it with read_log first."
+            raise RuntimeError("No saved match for '%s'. Check list_tracked."
                                % room)
         rid, name, key, st = hit
         if att is not None:
@@ -413,10 +388,8 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
 
 @mcp.tool()
 def usage() -> dict:
-    """How much disk the saved logs and attachments use, per account and
-    room, attachments by type and year. Nothing is ever deleted
-    automatically; to save space, narrow attachment_types or
-    max_attachment_mb, or turn attachments off for a room (settings)."""
+    """Show disk use by account, room and attachment type/year. Limit future copies via settings.
+    Active logs stay; migration backups expire after 14 days."""
     out = {"data_folder": _ACC.base, "accounts": {}}
     for key in _ACC.registered():
         out["accounts"][_ACC.label(key)] = _ACC.store(key).usage()
@@ -425,60 +398,49 @@ def usage() -> dict:
 
 @mcp.tool()
 def backup_key(save_path: str, password: str = "") -> dict:
-    """Write a recovery file for the encryption key of the saved logs — only
-    when the user chose to. It matters only if they keep a copy of the data
-    folder elsewhere: after a Windows reinstall or on another PC, that copy
-    opens only with this file. Without `password` the file itself is the
-    key (whoever holds it can open the logs); with one (8+ characters, passes
-    through this chat) it is wrapped. Ask where to keep it — not next to a
-    copy of the logs. Restoring needs one of the accounts registered now to
-    be logged in to KakaoTalk."""
+    """Write a recovery file for the log key, only when the user chose one. Ask where to keep it
+    (save_path, a file or folder) away from any copy of the logs. Without password the file
+    itself opens the logs; a password needs 8 or more characters and passes through this chat."""
     _ACC.key_ready()
     path = save_path.strip()
     if not path:
-        raise RuntimeError("save_path is empty")
+        raise RuntimeError("Choose a file path or existing folder.")
     if os.path.isdir(path):
         path = os.path.join(path, "kakaotalk-pc-mcp-key-recovery.ktrk")
     path = _unique(path)
     with open(path, "wb") as f:
         f.write(_ACC.vault.export_recovery(password, _ACC.registered()))
     return {"file": path, "password": bool(password),
-            "note": ("Keep this file and its password; both are needed." if password
-                     else "Whoever has this file can open the saved logs; keep it safe "
-                          "and apart from any copy of them.")}
+            "note": ("Keep both file and password for recovery." if password
+                     else "This file unlocks the logs. Keep it safe and separate.")}
 
 
 @mcp.tool()
 def restore_key(path: str, password: str = "") -> dict:
-    """Restore the encryption key from a recovery file made by backup_key
-    (after a Windows reinstall or on another PC, with the data folder copied
-    back). KakaoTalk must be running and logged in with one of the accounts
-    the file was made for. Refuses if a key already exists, so it never
-    replaces a working key."""
+    """Restore the log key from a recovery file made by backup_key, after the data folder was
+    copied back (new Windows install or another PC). Pass password when the file has one. When
+    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list
+    need no login. Refuses when a key already exists."""
     with open(path, "rb") as f:
         master, accounts = _ACC.vault.read_recovery(f.read(), password)
     if accounts:
         ud = engine.find_user_dir() if engine.find_kakao_pid() is not None else None
         if not ud:
-            raise RuntimeError("Start KakaoTalk and log in with your own account first; "
-                               "the recovery file restores only for the accounts it was "
-                               "made for.")
+            raise RuntimeError("Log in to KakaoTalk with your account listed in the file.")
         if os.path.basename(os.path.normpath(ud)) not in accounts:
-            raise RuntimeError("The logged-in KakaoTalk account is not one this recovery "
-                               "file was made for; nothing was restored.")
+            raise RuntimeError("Nothing restored. Log in with an account listed in this file.")
     _ACC.vault.restore(master)
     return {"restored": True, "accounts": [_ACC.label(k) for k in _ACC.registered()]}
 
 
 @mcp.tool()
 def export_log(room: str, save_dir: str = "", account: str = "") -> dict:
-    """Write a saved room's log as a readable plain-text file, plus its saved
-    attachments, into a folder (default Downloads/kakao_export/<room>). Use
-    when the user wants a plain copy; the export is not encrypted."""
+    """When the user asks for a plain copy, write a saved room (ID or part of the name, optional
+    account) as an unencrypted text file plus its saved attachments to save_dir (default
+    Downloads/kakao_export/<room>)."""
     hit = _one_tracked(room, account)
     if not hit:
-        raise RuntimeError("'%s' is not saved for any registered account; read it "
-                           "with read_log first." % room)
+        raise RuntimeError("No saved match for '%s'. Check list_tracked before exporting." % room)
     rid, name, key, st = hit
     safe = safe_name(name)
     folder = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
@@ -511,8 +473,8 @@ def _resolve_any(s, query):
         return hits[0]
     if hits:
         shown = _room_names(hits)
-        raise RuntimeError("Ambiguous room '%s'. Matches: %s" % (query, shown))
-    raise RuntimeError("No room matches '%s'." % query)
+        raise RuntimeError("Ambiguous room '%s'. Choose an ID: %s" % (query, shown))
+    raise RuntimeError("No match for '%s'. Check the room ID or name." % query)
 
 
 def _one_tracked(query, account="", stores=None):
@@ -532,19 +494,15 @@ def _one_tracked(query, account="", stores=None):
         rid, name, key = hits[0]
         return rid, name, key, _ACC.store(key, stores)
     shown = "; ".join("%s / %s (%s)" % (_ACC.label(k), n, r) for r, n, k in hits[:8])
-    raise RuntimeError("'%s' matches several tracked rooms; pass account= (and/or "
-                       "a room_id). Matches: %s" % (query, shown))
+    raise RuntimeError("Multiple matches for '%s'. Give account and/or room ID: %s" % (query, shown))
 
 
 @mcp.tool()
 def track(room: str, auto: bool = True) -> dict:
-    """Save a room for the logged-in account. Use only when the user wants the
-    room recorded from now on (in any wording): auto=True marks it for
-    continuous capture by the scheduled task. auto=False keeps it as an on-demand room
-    (captured only when read). If `auto_capture_running` is false, ask the
-    user whether to turn automatic capture on (`python install.py sync-on`
-    in the project folder) — never turn it on without being asked.
-    `room` is a room_id or name."""
+    """Save a room (ID or part of the name, also one not readable now) for the logged-in account.
+    auto=True records it from now on; use it only when the user wants that. auto=False keeps it
+    captured on demand only. auto_capture_running false means the scheduled task is off: ask the
+    user before running python install.py sync-on in the project folder, never without their yes."""
     s = _get_session()
     rid, name = _resolve_any(s, room)
     _ACC.store(s.account).track(rid, name, auto=auto)
@@ -554,11 +512,10 @@ def track(room: str, auto: bool = True) -> dict:
 
 @mcp.tool()
 def untrack(room: str, account: str = "") -> dict:
-    """Remove a room from a registered account's watchlist (default: the
-    account it is tracked under). Its existing log is kept."""
+    """Delist room (ID or partial name, optional account) without deleting its log."""
     hit = _one_tracked(room, account)
     if not hit:
-        raise RuntimeError("'%s' is not in any registered account's watchlist." % room)
+        raise RuntimeError("No tracked match for '%s'. Check list_tracked." % room)
     rid, name, key, st = hit
     existed = st.untrack(rid)
     return {"room_id": rid, "name": name, "account": _ACC.label(key),
@@ -567,9 +524,7 @@ def untrack(room: str, account: str = "") -> dict:
 
 @mcp.tool()
 def list_tracked() -> list:
-    """List saved rooms of every registered account: whether each is recorded
-    automatically (`auto`) or only on demand, how many messages are logged and
-    the last captured time. Works even if KakaoTalk is not running."""
+    """List saved rooms by registered account with auto, attachment override, count and last_captured."""
     out = []
     for key in _ACC.registered():
         st = _ACC.store(key)
@@ -590,13 +545,8 @@ def list_tracked() -> list:
 
 @mcp.tool()
 def sync(rooms: str = "") -> dict:
-    """Capture new messages into the logged-in account's own logs.
-
-    Decrypts only messages newer than the last capture and appends them.
-    `rooms` is a comma-separated list of room_ids/names; empty = that
-    account's whole watchlist. Rooms not readable right now (no key in memory)
-    are skipped and reported. Unregistered accounts are never captured.
-    """
+    """Append new messages for the current registered account. Empty rooms means all tracked rooms;
+    commas and whitespace split IDs or partial names. Use IDs for spaced names. Report skips."""
     s = _get_session()
     st = _ACC.store(s.account)
     s.readable_rooms()  # one memory pass to warm keys
@@ -606,7 +556,7 @@ def sync(rooms: str = "") -> dict:
         targets = list(st.watchlist().items())
     if not targets:
         return {"account": _ACC.label(s.account), "synced": [],
-                "note": "watchlist empty; track a room or pass rooms="}
+                "note": "No tracked rooms. Specify rooms to sync."}
     result = []
     for rid, name in targets:
         try:
@@ -633,30 +583,22 @@ def _parse_when(value):
             return int(datetime.datetime.strptime(v, fmt).timestamp())
         except ValueError:
             pass
-    raise RuntimeError("Unrecognised time '%s'; use YYYY-MM-DD [HH:MM] or unix seconds." % v)
+    raise RuntimeError("Invalid time '%s'. Use YYYY-MM-DD [HH:MM[:SS]] or Unix seconds." % v)
 
 
 @mcp.tool()
 def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
              sender: str = "", since: str = "", until: str = "") -> dict:
-    """Read a room's saved log, newest messages last.
-
-    Reads the saved log of a registered account, so it works even when the
-    room is not currently readable or KakaoTalk is closed — prefer it for
-    tracked rooms. Optional filters: `keyword` (message text), `sender`
-    (name), `since` / `until` ("YYYY-MM-DD", "YYYY-MM-DD HH:MM" or unix
-    seconds; `until` is exclusive). If the room is tracked under several
-    accounts, pass `account` (its name). `last_captured` tells how fresh the
-    log is.
-
-    Rooms are captured on demand: a room not saved yet is saved for the
-    logged-in account (on demand only, not recorded automatically;
-    `newly_saved: true`), and a room that is not auto-recorded gets its new
-    messages captured now when KakaoTalk is running. Rooms the user asked to
-    record continuously (`auto`) are kept fresh by the scheduled task.
-    Attachments show `saved: true` when a copy is kept (get it with
-    download_attachment).
-    """
+    """Read a room's saved log: the latest matching messages, oldest first (limit 1-1,000).
+    room is an ID or part of the name. With account (its label, exact or partial) only rooms
+    already saved for that account match. Without it, a room not saved yet is saved on demand
+    for the logged-in registered account (newly_saved: true). Rooms not recorded automatically
+    capture their new messages now when their account is logged in; auto rooms are kept fresh
+    by the scheduled task. last_captured tells how fresh the log is. saved: true on an
+    attachment means a local copy exists; up to 100 messages with pending attachments are
+    fetched per call.
+    keyword and sender match text and name substrings ignoring case. Use local YYYY-MM-DD
+    [HH:MM[:SS]] or Unix seconds for since (inclusive) and until (exclusive)."""
     stores = {}
     hit = _one_tracked(room, account, stores)
     newly, note = False, ""
@@ -664,7 +606,7 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
         rid, name, key, st = hit
     else:
         if account:
-            raise RuntimeError("'%s' is not saved for an account named '%s'."
+            raise RuntimeError("No saved match for '%s' under '%s'. Check list_tracked."
                                % (room, account))
         s = _get_session()                 # needs KakaoTalk + a registered account
         rid, name = _resolve_any(s, room)
@@ -678,8 +620,7 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
             if s.account == key:           # capture only through the same account
                 st.capture(rid, s.fetcher(rid))
         except Exception as e:             # e.g. not readable yet: return what is saved
-            note = ("Could not capture new messages now: %s Open the room once in "
-                    "KakaoTalk (or wait for a message) and read again." % e)
+            note = "Capture failed. Showing saved messages only. Resolve and retry: %s" % e
     saved = _save_attachments(st, rid, limit=100)
     match = _filter(keyword, sender)
     t0, t1 = _parse_when(since), _parse_when(until)

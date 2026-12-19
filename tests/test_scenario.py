@@ -40,6 +40,38 @@ def test_all_tools_against_snapshot():
         assert (export.parent / "attachments/moon.txt").read_bytes() == FILE
 
 
+def test_setup_once_while_pending(env):
+    s = env.server
+    user(env)
+    unregistered = s.status()
+    assert unregistered["setup_pending"] and "setup_question" not in unregistered
+    first = s.register_account()
+    assert first["setup_question"] == s._SETUP_Q
+    for result in (s.status(), s.track("101"), s.sync(), s.read_log("101")):
+        assert "setup_question" not in result
+    assert s.status()["setup_pending"] is True
+    s.settings(room="101", save_attachments="on")
+    assert s.status()["setup_pending"] is True
+    s.settings(save_attachments="off")
+    answered = s.status()
+    assert "setup_pending" not in answered and "setup_question" not in answered
+
+
+def test_capture_note_reports_cause(env):
+    user(env)
+    s = env.server
+    s.register_account()
+    note = s.read_log("103")["note"]
+    assert "not readable" in note and "opened" in note
+
+    def denied(*args):
+        raise PermissionError("Access denied")
+
+    env.mp.setattr(env.store.Store, "capture", denied)
+    note = s.read_log("101")["note"]
+    assert "Access denied" in note and "open" not in note.lower()
+
+
 def test_native_import(env):
     assert sys.modules["server"] is env.server
 

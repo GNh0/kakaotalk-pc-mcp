@@ -11,7 +11,7 @@
     "tools": [
       {
         "name": "status",
-        "description": "Report whether KakaoTalk is running, which account is logged in, whether\n    it is registered, how many rooms are readable now, and whether scheduled\n    automatic capture is on.",
+        "description": "Check app, account, registration, scheduled capture and readable room count.\n    setup_pending means the user hasn't answered yet.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -19,7 +19,7 @@
       },
       {
         "name": "register_account",
-        "description": "Register the currently logged-in KakaoTalk account so it can be read and\n    logged. Only register your own accounts. Each registered account keeps its\n    own watchlist and logs. `label` optionally names it (default: its profile\n    nickname).",
+        "description": "Enable reading and logging only after the user confirms the logged-in account is theirs.\n    Optional label overrides the profile nickname when known.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -32,7 +32,7 @@
       },
       {
         "name": "unregister_account",
-        "description": "Stop reading and logging the currently logged-in account. Its existing\n    logs are kept on disk but no longer shown.",
+        "description": "Stop reading and logging the current account. Hide but keep its logs.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -40,7 +40,7 @@
       },
       {
         "name": "label_account",
-        "description": "Rename the currently logged-in (registered) account, e.g. \"회사\".\n    By default an account shows as its profile nickname.",
+        "description": "Rename the current registered account with a nonblank label.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -55,7 +55,7 @@
       },
       {
         "name": "list_rooms",
-        "description": "List the chat rooms that can be read right now (their keys are resident\n    in KakaoTalk's memory), most recently active first.\n\n    Returns room_id, name, and last_active time. Reading a room does NOT open\n    it or mark it read.\n    ",
+        "description": "List readable rooms by last_active, newest first, with room_id and name.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -63,7 +63,7 @@
       },
       {
         "name": "read_room",
-        "description": "Read the most recent messages from a room.\n\n    `room` may be the room_id or part of the room name (as shown by list_rooms).\n    Returns messages oldest-to-newest with sender name, time, text, and any\n    attachment metadata (image/video/file with a download url).\n    ",
+        "description": "Read recent messages and media details oldest first. Use room ID or partial name; limit 1-300.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -82,7 +82,7 @@
       },
       {
         "name": "search_room",
-        "description": "Search a room's recent messages by keyword and/or sender name.\n\n    `room` is a room_id or name substring. `keyword` matches message text\n    (case-insensitive). `sender` matches the sender's display name.\n    ",
+        "description": "Search the last 2,000 messages in room (ID or partial name) by keyword in text and/or sender\n    in display name, ignoring case. Return latest hits (limit 1-300).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -109,7 +109,7 @@
       },
       {
         "name": "new_messages",
-        "description": "Return messages newer than the `since` unix timestamp.\n\n    Without `room`, scans every readable room and returns only those with new\n    messages — use this to poll for incoming chats. With `room`, limits to one.\n    ",
+        "description": "Poll after since (Unix seconds) in room (ID or partial name) or all readable rooms.\n    Return up to 200 newest per room with activity. Report skipped rooms as failed, not empty.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -128,7 +128,7 @@
       },
       {
         "name": "download_attachment",
-        "description": "Save a message's image/video/file into a folder under a readable name\n    (files keep their original name). Uses the saved copy when there is one —\n    that works after the link expired and with KakaoTalk closed. Otherwise\n    downloads from KakaoTalk's link, which expires within days.\n    `room` is a room_id or name, `log_id` comes from read_log/read_room.\n    Default folder: Downloads/kakao_media.",
+        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Uses a saved copy when there is one (works after the link expired\n    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the\n    live link of that message among the logged-in account's latest 2,000 messages while the\n    link is valid, up to 200 MB per file. Returns the saved paths.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -155,7 +155,7 @@
       },
       {
         "name": "settings",
-        "description": "Show or change how saved logs are kept (empty = leave as is). Change\n    these only when the user asks or answers the one-time setup question.\n\n    `encrypt_logs`: 'on' (default) keeps logs and saved attachments encrypted\n    with a key only this Windows user can open; 'off' keeps a readable copy\n    (monthly .jsonl files and attachments under their own names). Switching\n    converts everything already saved.\n    `save_attachments`: 'on' keeps copies of attachments when messages are\n    logged (links expire within days); 'off' keeps only the messages. With\n    `room` it applies to that saved room only ('default' = follow the\n    general setting).\n    `attachment_types`: comma list of image, file, video.\n    `max_attachment_mb`: larger attachments are skipped (not deleted later).\n    ",
+        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts all logs and files\n    (on, the default: only this Windows user can open them; off: a readable database, monthly\n    JSONL files and files under their own names). save_attachments turns attachment copies\n    on or off and can fetch older media now. With room (a saved room's ID or part of its name,\n    optional account) only save_attachments applies, to that room; 'default' follows the\n    general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -198,7 +198,7 @@
       },
       {
         "name": "usage",
-        "description": "How much disk the saved logs and attachments use, per account and\n    room, attachments by type and year. Nothing is ever deleted\n    automatically; to save space, narrow attachment_types or\n    max_attachment_mb, or turn attachments off for a room (settings).",
+        "description": "Show disk use by account, room and attachment type/year. Limit future copies via settings.\n    Active logs stay; migration backups expire after 14 days.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -206,7 +206,7 @@
       },
       {
         "name": "backup_key",
-        "description": "Write a recovery file for the encryption key of the saved logs — only\n    when the user chose to. It matters only if they keep a copy of the data\n    folder elsewhere: after a Windows reinstall or on another PC, that copy\n    opens only with this file. Without `password` the file itself is the\n    key (whoever holds it can open the logs); with one (8+ characters, passes\n    through this chat) it is wrapped. Ask where to keep it — not next to a\n    copy of the logs. Restoring needs one of the accounts registered now to\n    be logged in to KakaoTalk.",
+        "description": "Write a recovery file for the log key, only when the user chose one. Ask where to keep it\n    (save_path, a file or folder) away from any copy of the logs. Without password the file\n    itself opens the logs; a password needs 8 or more characters and passes through this chat.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -225,7 +225,7 @@
       },
       {
         "name": "restore_key",
-        "description": "Restore the encryption key from a recovery file made by backup_key\n    (after a Windows reinstall or on another PC, with the data folder copied\n    back). KakaoTalk must be running and logged in with one of the accounts\n    the file was made for. Refuses if a key already exists, so it never\n    replaces a working key.",
+        "description": "Restore the log key from a recovery file made by backup_key, after the data folder was\n    copied back (new Windows install or another PC). Pass password when the file has one. When\n    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list\n    need no login. Refuses when a key already exists.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -244,7 +244,7 @@
       },
       {
         "name": "export_log",
-        "description": "Write a saved room's log as a readable plain-text file, plus its saved\n    attachments, into a folder (default Downloads/kakao_export/<room>). Use\n    when the user wants a plain copy; the export is not encrypted.",
+        "description": "When the user asks for a plain copy, write a saved room (ID or part of the name, optional\n    account) as an unencrypted text file plus its saved attachments to save_dir (default\n    Downloads/kakao_export/<room>).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -267,7 +267,7 @@
       },
       {
         "name": "track",
-        "description": "Save a room for the logged-in account. Use only when the user wants the\n    room recorded from now on (in any wording): auto=True marks it for\n    continuous capture by the scheduled task. auto=False keeps it as an on-demand room\n    (captured only when read). If `auto_capture_running` is false, ask the\n    user whether to turn automatic capture on (`python install.py sync-on`\n    in the project folder) — never turn it on without being asked.\n    `room` is a room_id or name.",
+        "description": "Save a room (ID or part of the name, also one not readable now) for the logged-in account.\n    auto=True records it from now on; use it only when the user wants that. auto=False keeps it\n    captured on demand only. auto_capture_running false means the scheduled task is off: ask the\n    user before running python install.py sync-on in the project folder, never without their yes.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -286,7 +286,7 @@
       },
       {
         "name": "untrack",
-        "description": "Remove a room from a registered account's watchlist (default: the\n    account it is tracked under). Its existing log is kept.",
+        "description": "Delist room (ID or partial name, optional account) without deleting its log.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -305,7 +305,7 @@
       },
       {
         "name": "list_tracked",
-        "description": "List saved rooms of every registered account: whether each is recorded\n    automatically (`auto`) or only on demand, how many messages are logged and\n    the last captured time. Works even if KakaoTalk is not running.",
+        "description": "List saved rooms by registered account with auto, attachment override, count and last_captured.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -313,7 +313,7 @@
       },
       {
         "name": "sync",
-        "description": "Capture new messages into the logged-in account's own logs.\n\n    Decrypts only messages newer than the last capture and appends them.\n    `rooms` is a comma-separated list of room_ids/names; empty = that\n    account's whole watchlist. Rooms not readable right now (no key in memory)\n    are skipped and reported. Unregistered accounts are never captured.\n    ",
+        "description": "Append new messages for the current registered account. Empty rooms means all tracked rooms;\n    commas and whitespace split IDs or partial names. Use IDs for spaced names. Report skips.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -326,7 +326,7 @@
       },
       {
         "name": "read_log",
-        "description": "Read a room's saved log, newest messages last.\n\n    Reads the saved log of a registered account, so it works even when the\n    room is not currently readable or KakaoTalk is closed — prefer it for\n    tracked rooms. Optional filters: `keyword` (message text), `sender`\n    (name), `since` / `until` (\"YYYY-MM-DD\", \"YYYY-MM-DD HH:MM\" or unix\n    seconds; `until` is exclusive). If the room is tracked under several\n    accounts, pass `account` (its name). `last_captured` tells how fresh the\n    log is.\n\n    Rooms are captured on demand: a room not saved yet is saved for the\n    logged-in account (on demand only, not recorded automatically;\n    `newly_saved: true`), and a room that is not auto-recorded gets its new\n    messages captured now when KakaoTalk is running. Rooms the user asked to\n    record continuously (`auto`) are kept fresh by the scheduled task.\n    Attachments show `saved: true` when a copy is kept (get it with\n    download_attachment).\n    ",
+        "description": "Read a room's saved log: the latest matching messages, oldest first (limit 1-1,000).\n    room is an ID or part of the name. With account (its label, exact or partial) only rooms\n    already saved for that account match. Without it, a room not saved yet is saved on demand\n    for the logged-in registered account (newly_saved: true). Rooms not recorded automatically\n    capture their new messages now when their account is logged in; auto rooms are kept fresh\n    by the scheduled task. last_captured tells how fresh the log is. saved: true on an\n    attachment means a local copy exists; up to 100 messages with pending attachments are\n    fetched per call.\n    keyword and sender match text and name substrings ignoring case. Use local YYYY-MM-DD\n    [HH:MM[:SS]] or Unix seconds for since (inclusive) and until (exclusive).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -372,7 +372,8 @@
       "args": {},
       "result": {
         "running": false,
-        "message": "KakaoTalk is not running. Start and log in, then retry."
+        "message": "KakaoTalk is not running. Ask the user to start it and log in, then retry.",
+        "setup_pending": true
       }
     },
     "stopped_read": {
@@ -380,7 +381,7 @@
       "args": {},
       "error": {
         "type": "RuntimeError",
-        "message": "KakaoTalk is not running. Start and log in to KakaoTalk, then retry."
+        "message": "KakaoTalk is not running. Ask the user to start it and log in, then retry."
       }
     },
     "unknown": {
@@ -391,8 +392,9 @@
         "pid": -123,
         "account": "계정-orbit-",
         "registered": false,
+        "setup_pending": true,
         "auto_capture_running": false,
-        "note": "This account is not registered, so nothing is read or logged. Call register_account() only if it is your own."
+        "note": "Account not registered. Ask the user if the logged-in account is theirs. Call register_account only after they confirm."
       }
     },
     "refused": {
@@ -402,7 +404,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "The logged-in KakaoTalk account is not registered, so it is not read or logged. If it is your own account, call register_account()."
+        "message": "Account not registered. Ask the user if the logged-in account is theirs. Call register_account only after they confirm."
       }
     },
     "refused_sync": {
@@ -410,7 +412,7 @@
       "args": {},
       "error": {
         "type": "RuntimeError",
-        "message": "The logged-in KakaoTalk account is not registered, so it is not read or logged. If it is your own account, call register_account()."
+        "message": "Account not registered. Ask the user if the logged-in account is theirs. Call register_account only after they confirm."
       }
     },
     "register": {
@@ -419,7 +421,7 @@
       "result": {
         "account": "계정-orbit-",
         "registered": true,
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        "setup_question": "First-time settings are not chosen. Ask the user once, in one question: 1) Save attachments with the logs? KakaoTalk's links expire (images in about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each and videos off (videos take the most space). Apply with settings(save_attachments='on' or 'off', plus attachment_types or max_attachment_mb for other limits). 2) A recovery file for the log key? None (default; enough unless they keep a copy of the data folder elsewhere), a key file (whoever holds it can open the logs; keep it apart from any copy of them) or a password-protected file (safest; the password passes through this chat). Make one with backup_key only if they pick it."
       }
     },
     "empty_label": {
@@ -429,7 +431,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "label is empty"
+        "message": "Provide a nonblank label."
       }
     },
     "label": {
@@ -449,9 +451,10 @@
         "pid": -123,
         "account": "Nova",
         "registered": true,
+        "setup_pending": true,
         "auto_capture_running": false,
         "readable_room_count": 2,
-        "note": "A room is readable once it has been active this session. Rooms not listed have no key in memory yet.",
+        "note": "For missing rooms, ask the user to open them or wait for a message.",
         "settings": {
           "encrypt_logs": true,
           "save_attachments": null,
@@ -461,8 +464,7 @@
           ],
           "max_attachment_mb": 25
         },
-        "data_folder": "<TEMP>/data",
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        "data_folder": "<TEMP>/data"
       }
     },
     "rooms": {
@@ -488,7 +490,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "Ambiguous room 'Moon'. Matches: Moon Lab (101); Moon Dock (102)"
+        "message": "Ambiguous room 'Moon'. Choose an ID: Moon Lab (101); Moon Dock (102)"
       }
     },
     "unknown_room": {
@@ -498,7 +500,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "No readable room matches 'missing'. Use list_rooms to see what is readable now."
+        "message": "No readable match for 'missing'. Check list_rooms or ask the user to open the room."
       }
     },
     "read": {
@@ -711,7 +713,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "Message 2 has no downloadable attachment."
+        "message": "No attachment on message 2. Check log_id."
       }
     },
     "empty": {
@@ -720,7 +722,7 @@
       "result": {
         "account": "Nova",
         "synced": [],
-        "note": "watchlist empty; track a room or pass rooms="
+        "note": "No tracked rooms. Specify rooms to sync."
       }
     },
     "track": {
@@ -733,8 +735,7 @@
         "name": "Moon Lab",
         "account": "Nova",
         "auto": true,
-        "auto_capture_running": false,
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        "auto_capture_running": false
       }
     },
     "inactive": {
@@ -747,8 +748,7 @@
         "name": "Silent",
         "account": "Nova",
         "auto": true,
-        "auto_capture_running": false,
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        "auto_capture_running": false
       }
     },
     "sync": {
@@ -768,8 +768,7 @@
             "name": "Silent",
             "skipped": "Room 103 is not readable right now: its key is not in memory. It becomes readable after a message arrives or the room is opened."
           }
-        ],
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        ]
       }
     },
     "sync_again": {
@@ -791,8 +790,7 @@
             "name": "Silent",
             "skipped": "Room 103 is not readable right now: its key is not in memory. It becomes readable after a message arrives or the room is opened."
           }
-        ],
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        ]
       }
     },
     "demand": {
@@ -819,8 +817,7 @@
         ],
         "auto": false,
         "auto_capture_running": false,
-        "newly_saved": true,
-        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+        "newly_saved": true
       }
     },
     "list": {
@@ -878,7 +875,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "encrypt_logs must be 'on' or 'off'."
+        "message": "encrypt_logs: use on/off."
       }
     },
     "bad_kind": {
@@ -918,7 +915,7 @@
         "registered": true,
         "auto_capture_running": false,
         "readable_room_count": 2,
-        "note": "A room is readable once it has been active this session. Rooms not listed have no key in memory yet.",
+        "note": "For missing rooms, ask the user to open them or wait for a message.",
         "settings": {
           "encrypt_logs": true,
           "save_attachments": false,
@@ -1143,7 +1140,7 @@
       "result": {
         "file": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk",
         "password": false,
-        "note": "Whoever has this file can open the saved logs; keep it safe and apart from any copy of them."
+        "note": "This file unlocks the logs. Keep it safe and separate."
       }
     },
     "backup_wrapped": {
@@ -1155,7 +1152,7 @@
       "result": {
         "file": "<TEMP>/kakaotalk-pc-mcp-key-recovery (2).ktrk",
         "password": true,
-        "note": "Keep this file and its password; both are needed."
+        "note": "Keep both file and password for recovery."
       }
     },
     "already": {
@@ -1186,7 +1183,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "Start KakaoTalk and log in with your own account first; the recovery file restores only for the accounts it was made for."
+        "message": "Log in to KakaoTalk with your account listed in the file."
       }
     },
     "restore_key": {
@@ -1477,7 +1474,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "Unrecognised time 'yesterday'; use YYYY-MM-DD [HH:MM] or unix seconds."
+        "message": "Invalid time 'yesterday'. Use YYYY-MM-DD [HH:MM[:SS]] or Unix seconds."
       }
     },
     "same_account": {
@@ -1487,7 +1484,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "'Moon' matches several tracked rooms; pass account= (and/or a room_id). Matches: Nova / Moon Lab (101); Nova / Moon Dock (102)"
+        "message": "Multiple matches for 'Moon'. Give account and/or room ID: Nova / Moon Lab (101); Nova / Moon Dock (102)"
       }
     },
     "wrong_account": {
@@ -1497,7 +1494,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "The logged-in KakaoTalk account is not one this recovery file was made for; nothing was restored."
+        "message": "Nothing restored. Log in with an account listed in this file."
       }
     },
     "register_b": {
@@ -1531,7 +1528,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "'101' matches several tracked rooms; pass account= (and/or a room_id). Matches: Nova / Moon Lab (101); Nova(2) / Moon Lab (101)"
+        "message": "Multiple matches for '101'. Give account and/or room ID: Nova / Moon Lab (101); Nova(2) / Moon Lab (101)"
       }
     },
     "first": {
@@ -1671,7 +1668,7 @@
       },
       "error": {
         "type": "RuntimeError",
-        "message": "'101' is not saved for an account named 'missing'."
+        "message": "No saved match for '101' under 'missing'. Check list_tracked."
       }
     },
     "unregister": {
