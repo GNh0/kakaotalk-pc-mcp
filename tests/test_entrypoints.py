@@ -70,6 +70,19 @@ def test_task_korean_without_bom(env):
     assert task.scheduled_capture_on()
 
 
+def test_codex_keeps_user_comments(env):
+    """Comments near the server block belong to the user and survive add and remove."""
+    cfg = env.home / ".codex" / "config.toml"
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    text = ('model = "m"\n\n[mcp_servers.kakaotalk]\ncommand = "old"\nargs = ["old"]\n'
+            '# notes about the next table\n[projects."C:/dev/[team]"]\ntrust_level = "trusted"\n')
+    cfg.write_text(text, encoding="utf-8")
+    assert env.install._codex_add(False).endswith("registered")
+    assert env.install._codex_add(True).endswith("removed")
+    final = cfg.read_text(encoding="utf-8")
+    assert "# notes about the next table\n[projects" in final and "kakaotalk" not in final
+
+
 @pytest.mark.parametrize("enabled", ["true", "false"])
 def test_task_korean_oem_codepage(env, enabled):
     """Piped schtasks output on Korean Windows is cp949 with a UTF-16 declaration."""

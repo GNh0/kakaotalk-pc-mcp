@@ -101,7 +101,8 @@ def _codex_strip(text):
             ours = NAME in item
         else:
             ours = NAME in header.get("mcp_servers", {})
-        if not ours:
+        # The block this program writes has no comments: a comment line is the user's.
+        if not ours or (not item and "".join(block).strip().startswith("#")):
             out.extend(block)
         block.clear()
     out.extend(block)
