@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import struct
+import tempfile
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -62,15 +63,15 @@ def _derive(master, label):
 
 def _write_new(path, data):
     """Create `path` with `data`; never replaces an existing file."""
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False)
     try:
-        os.rename(tmp, path)
-    except FileExistsError:
-        os.remove(tmp)
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.rename(tmp.name, path)
+    except OSError:
+        os.remove(tmp.name)
         raise
 
 

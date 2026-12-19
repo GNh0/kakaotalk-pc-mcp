@@ -61,7 +61,7 @@ or [Korean setup guide](설치방법.md).
 | `read_room(room, limit=30)` | latest messages (limit 1–300; room ID or partial name) |
 | `search_room(room, keyword="", sender="", limit=50)` | search the latest 2,000 messages (result limit 1–300) |
 | `new_messages(since, room="")` | up to 200 newest messages per readable room after a Unix timestamp, plus any failures |
-| `download_attachment(room, log_id, save_dir="", account="")` | write a readable file; account selects a saved copy only. Otherwise check the current login's latest 2,000 messages for a live link |
+| `download_attachment(room, log_id, save_dir="", account="")` | write a readable file from a saved copy or a link in the latest 2,000 messages. With `account`, use a link only if that account is logged in |
 | `register_account(label="")` | allow reading and logging after confirming the current login is yours |
 | `unregister_account()` | stop reading and logging that account; hide but retain its logs |
 | `label_account(label)` | set the current registered account's display name |
@@ -97,8 +97,8 @@ python watcher.py --interval 3 --out watch.log
 ```
 
 By default, the watcher follows auto rooms of the current registered account.
-It checks for changes and emits events and newly captured messages as
-plaintext JSON lines (NDJSON). Protect the output file like an export.
+It emits events as JSON lines (NDJSON). `--out` appends messages, account and
+room names in **plaintext** even with `encrypt_logs` on. Protect it like an export.
 
 ## How it works
 
@@ -124,8 +124,8 @@ even for a room both accounts are in. See [Storage](#storage).
 
 Live reads, the watcher and `sync_cli.py` follow the current login
 (the most recently active KakaoTalk user folder). An account shows as its
-profile nickname when known, or a name set with `label_account`. A temporary
-identifier may appear on first registration. Duplicate names are numbered.
+profile nickname when known, otherwise a temporary identifier. A custom label
+overrides both. Duplicate names are numbered.
 `list_tracked` lists rooms across accounts. To disambiguate saved rooms, pass
 `account` (full or partial label) to `read_log`, `untrack`, `export_log`,
 `download_attachment` or room-specific `settings`.
@@ -135,8 +135,9 @@ identifier may appear on first registration. Duplicate names are numbered.
 Saved logs live in `%LOCALAPPDATA%\kakaotalk-pc-mcp` (override with the
 `KAKAOTALK_MCP_DATA` environment variable), normally outside the program folder.
 When the target does not exist, `install.py add` migrates an old `data` folder.
-If the move needs a copy, a `data.moved-*` backup can remain in the project.
-Check for old data and watcher output before sharing the program folder.
+If the move fails, copying can leave a `data.moved-*` backup in the project.
+`python install.py doctor` flags both leftover `data` and `data.moved-*` paths
+without moving them. Exclude them and watcher output before sharing the folder.
 Imported rooms are checked; unreadable old lines are set aside in quarantine.
 
 ```

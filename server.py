@@ -18,6 +18,7 @@ from kakao.rooms import any_matches, matches, split_rooms
 from kakao.store import (FILE_TIME, KINDS, TIME_FORMAT, Accounts, _checksum, _ext,
                          _nice_name, _unique, _urls, safe_name)
 from kakao.task import scheduled_capture_on
+from kakao.vault import _write_new
 
 mcp = MCPServer("kakaotalk-local")
 
@@ -156,8 +157,8 @@ def register_account(label: str = "") -> dict:
     """Enable reading and logging only after the user confirms the logged-in account is theirs.
     Optional label overrides the profile nickname when known."""
     s = _get_session(require_registered=False)
-    _ACC.note(s.account, s.own_name())
     _ACC.set_registered(s.account, True)
+    _ACC.note(s.account, s.own_name())
     if label.strip():
         _ACC.set_label(s.account, label.strip())
     return _with_setup({"account": _ACC.label(s.account), "registered": True})
@@ -250,10 +251,9 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
                         account: str = "") -> dict:
     """Save a message's image, video or file unencrypted under a readable name in save_dir
     (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from
-    read_room or read_log. Uses a saved copy when there is one (works after the link expired
-    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the
-    live link of that message among the logged-in account's latest 2,000 messages while the
-    link is valid, up to 200 MB per file. Returns the saved paths."""
+    read_room or read_log. Prefer a saved copy (even offline). Otherwise use a valid link
+    from the latest 2,000 messages, up to 200 MB per file. account selects a saved copy
+    and permits a live link only for that same login. Returns the saved paths."""
     save_dir = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
                                         "kakao_media")
     hit = _one_tracked(room, account)
@@ -264,7 +264,16 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
             paths = st.export_attachment(rid, m, save_dir)
             if paths:
                 return {"paths": paths, "source": "saved copy"}
-    s = _get_session()
+    try:
+        s = _get_session()
+    except RuntimeError as e:
+        if account.strip():
+            raise RuntimeError("No saved copy. %s" % e) from None
+        raise
+    if account.strip():
+        selected = [key] if hit else _account_keys(account)
+        if selected != [s.account]:
+            raise RuntimeError("No saved copy; check the account and current login.")
     rid = _resolve_room(s, room)
     target = None
     for m in s.messages(rid, limit=2000):
@@ -408,8 +417,7 @@ def backup_key(save_path: str, password: str = "") -> dict:
     if os.path.isdir(path):
         path = os.path.join(path, "kakaotalk-pc-mcp-key-recovery.ktrk")
     path = _unique(path)
-    with open(path, "wb") as f:
-        f.write(_ACC.vault.export_recovery(password, _ACC.registered()))
+    _write_new(path, _ACC.vault.export_recovery(password, _ACC.registered()))
     return {"file": path, "password": bool(password),
             "note": ("Keep both file and password for recovery." if password
                      else "This file unlocks the logs. Keep it safe and separate.")}
@@ -477,8 +485,7 @@ def _resolve_any(s, query):
     raise RuntimeError("No match for '%s'. Check the room ID or name." % query)
 
 
-def _one_tracked(query, account="", stores=None):
-    stores = {} if stores is None else stores
+def _account_keys(account):
     keys = _ACC.registered()
     a = account.strip().lower()
     if a:
@@ -486,7 +493,12 @@ def _one_tracked(query, account="", stores=None):
         labels = {k: _ACC.label(k).lower() for k in keys}
         keys = ([k for k in labels if labels[k] == a] or
                 [k for k in labels if a in labels[k]])
-    hits = matches(query, ((rid, name, k) for k in keys
+    return keys
+
+
+def _one_tracked(query, account="", stores=None):
+    stores = {} if stores is None else stores
+    hits = matches(query, ((rid, name, k) for k in _account_keys(account)
                            for rid, name in _ACC.store(k, stores).watchlist().items()))
     if not hits:
         return None

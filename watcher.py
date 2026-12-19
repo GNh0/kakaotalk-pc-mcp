@@ -79,7 +79,8 @@ def main(argv=None):
     ap.add_argument("--rooms", default="")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--interval", type=float, default=3.0)
-    ap.add_argument("--out", default="")
+    ap.add_argument("--out", default="", help="Append messages, account and room names "
+                    "as plaintext NDJSON even with encrypt_logs on.")
     args = ap.parse_args(argv)
     out_file = open(args.out, "a", encoding="utf-8") if args.out else None
 
@@ -124,11 +125,11 @@ def main(argv=None):
 
         cur = _mtimes(session.chat_dir, rooms)
         changed = [rid for rid, mt in cur.items() if mt > mtimes.get(rid, 0) + 0.0005]
-        mtimes = cur
         for rid in changed:
             try:
                 new = store.capture(rid, session.fetcher(rid))
             except Exception as e:
+                cur[rid] = mtimes.get(rid, 0)
                 _emit({"event": "unreadable", "room_id": rid,
                        "reason": str(e)}, out_file)
                 continue
@@ -144,6 +145,7 @@ def main(argv=None):
             label = ACC.label(session.account)
             for m in new:
                 _emit(dict(m, account=label, event="message", room_id=rid, room=name), out_file)
+        mtimes = cur
 
 
 if __name__ == "__main__":

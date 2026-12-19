@@ -128,7 +128,7 @@
       },
       {
         "name": "download_attachment",
-        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Uses a saved copy when there is one (works after the link expired\n    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the\n    live link of that message among the logged-in account's latest 2,000 messages while the\n    link is valid, up to 200 MB per file. Returns the saved paths.",
+        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Prefer a saved copy (even offline). Otherwise use a valid link\n    from the latest 2,000 messages, up to 200 MB per file. account selects a saved copy\n    and permits a live link only for that same login. Returns the saved paths.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -419,7 +419,7 @@
       "tool": "register_account",
       "args": {},
       "result": {
-        "account": "계정-orbit-",
+        "account": "루미",
         "registered": true,
         "setup_question": "First-time settings are not chosen. Ask the user once, in one question: 1) Save attachments with the logs? KakaoTalk's links expire (images in about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each and videos off (videos take the most space). Apply with settings(save_attachments='on' or 'off', plus attachment_types or max_attachment_mb for other limits). 2) A recovery file for the log key? None (default; enough unless they keep a copy of the data folder elsewhere), a key file (whoever holds it can open the logs; keep it apart from any copy of them) or a password-protected file (safest; the password passes through this chat). Make one with backup_key only if they pick it."
       }
