@@ -76,7 +76,8 @@ or [Korean setup guide](설치방법.md).
 | `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional log key recovery; only a verified match can replace a nonworking key |
 
 For a one-time look without saving a log, use the live room, search or
-new-message tools. The first live memory scan takes about 30 seconds.
+new-message tools. The first live memory scan takes about 15 to 30 seconds; later calls reuse it and
+return in well under a second until a room without a key becomes active.
 For a saved copy, `read_log` checks tracked rooms across registered accounts.
 If no room matches, it adds an on-demand room under the current registered
 login **only when account is omitted**. With an explicit account it requires
