@@ -219,24 +219,32 @@ class Accounts:
             self.set_settings(**self.settings())
         self.key_ready()
 
-    def _has_encrypted_data(self):
-        if os.path.exists(self._sealed):
-            return True
+    def _legacy_lines(self):
         root = Path(self.base, "accounts")
-        if any(root.glob("*/store.db")):
-            return True
         for folder in (Path(self.base, "logs"), *root.glob("*/logs")):
             for path in folder.glob("*.jsonl"):
                 with path.open("rb") as f:
-                    if any(line.lstrip().startswith(b"E1:") for line in f):
-                        return True
+                    for line in f:
+                        if line.lstrip().startswith(b"E1:"):
+                            yield line.strip()
+
+    def _opens_legacy(self, vault):
+        for line in self._legacy_lines():
+            with contextlib.suppress(InvalidTag, ValueError):
+                vault.open_legacy_line(line.decode("ascii"))
+                return True
         return False
 
     def key_ready(self):
         """Never generate a replacement key for existing chats."""
+        saved = os.path.exists(self._sealed) or any(Path(self.base, "accounts").glob("*/store.db"))
         if self.vault.exists():
-            return self.vault.load()
-        if self._has_encrypted_data():
+            vault = self.vault.load()
+            # Do not bind a new registry or database to an unusable legacy key.
+            if not saved and any(self._legacy_lines()) and not self._opens_legacy(vault):
+                raise KeyMissing("Cannot open legacy logs. Restore the right key (restore_key).")
+            return vault
+        if saved or any(self._legacy_lines()):
             raise KeyMissing(
                 "The encryption key is missing (%s), but saved chats exist. Restore "
                 "the key from its recovery file (restore_key); a new key would not "
@@ -254,7 +262,10 @@ class Accounts:
                         raise KeyMissing("Cannot verify the key for %s." % db)
                     checks.add(row[0])
             registry = Path(self._sealed).read_bytes() if os.path.exists(self._sealed) else None
-            self.vault.restore(master, checks, registry)
+            legacy = None
+            if not checks and registry is None and any(self._legacy_lines()):
+                legacy = self._opens_legacy
+            self.vault.restore(master, checks, registry, legacy)
 
     def _read_registry(self):
         if os.path.exists(self._sealed):
@@ -633,8 +644,7 @@ class Store:
                 if len(batch) < page:
                     break
                 since = batch[-1]["sent_at"], batch[-1]["log_id"]
-        if written:
-            self.mirror(room_id)
+        self.mirror(room_id)
         return written
 
     def _iter_messages(self, con, rid, since, until):
@@ -840,8 +850,11 @@ class Store:
         try:
             with self._db(write=True) as con:
                 rid, fmt, info = self._room(con, room_id)
-                prev = con.execute("SELECT tries FROM attachments WHERE room=? AND "
+                mkey = self._mkey(room_id, meta["log_id"], fmt)
+                prev = con.execute("SELECT tries, state FROM attachments WHERE room=? AND "
                                    "mkey=? AND n=?", (rid, mkey, n)).fetchone()
+                if prev and prev[1] == "saved":
+                    return  # another fetch won; the caller discards its own .part
                 tries = (prev[0] if prev else 0) + (state == "failed")
                 meta = dict(meta, reason=reason) if reason else meta
                 path = file_fmt = None
@@ -908,14 +921,46 @@ class Store:
             if digest.hexdigest() == record[2]:
                 return digest
 
+    def _retire(self, path, matches, replacement=None):
+        """Verify the file we moved, never delete by its public name. Windows
+        rename fails rather than overwriting a file saved in the meantime."""
+        moved = os.path.join(os.path.dirname(path), os.urandom(12).hex() + ".tmp")
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        try:
+            os.rename(path, moved)
+        except OSError:
+            return False
+        published = False
+        try:
+            if not os.path.islink(moved) and os.path.isfile(moved):
+                with open(moved, "rb") as f:
+                    owned = matches(f)
+                if owned:
+                    if replacement:
+                        os.rename(replacement, path)
+                        published = True
+                    os.remove(moved)
+                    return True
+        except OSError:
+            pass
+        try:
+            os.rename(moved, path)
+        except OSError:
+            self.files_kept.append(moved)
+        return published
+
     def _write_month(self, folder, month, record, data, rebuild):
         base = os.path.join(folder, month + ".jsonl")
         path = os.path.join(folder, record[0]) if record else base
-        if record and not rebuild and not os.path.islink(path):
+        if record and not os.path.islink(path) and (
+                not rebuild or record[1:] == [len(data), hashlib.sha256(data).hexdigest()]):
             with contextlib.suppress(OSError):
-                with open(path, "r+b") as f:
+                with open(path, "rb" if rebuild else "r+b") as f:
                     digest = self._mirror_hash(f, record)
                     if digest:
+                        if rebuild:
+                            return record  # this month finished before a later write failed
                         f.seek(0, os.SEEK_END)
                         f.write(data)
                         digest.update(data)
@@ -927,13 +972,9 @@ class Store:
                 tmp.write(data)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-            if rebuild and record and not os.path.islink(path):
-                with contextlib.suppress(OSError):
-                    with open(path, "rb") as f:
-                        owned = self._mirror_hash(f, record)
-                    if owned:
-                        os.replace(tmp.name, path)
-                        return [record[0], len(data), hashlib.sha256(data).hexdigest()]
+            if rebuild and record and self._retire(
+                    path, lambda f: self._mirror_hash(f, record), tmp.name):
+                return [record[0], len(data), hashlib.sha256(data).hexdigest()]
             dest = _unique(base)
             os.rename(tmp.name, dest)  # Windows: never replace a newly arrived file
             if dest != path and os.path.exists(path):
@@ -952,25 +993,33 @@ class Store:
             return 0
         try:
             with self._db(write=True) as con:
-                rid, fmt, info = self._room(con, room_id)
-                if fmt != PLAIN:
+                room = self._room(con, room_id)
+                if not room or room[1] != PLAIN:
                     return 0
-                folder = self._room_dir(room_id, info["name"])
+                rid, _, info = room
                 wm = int(info.get("mirrored") or 0)
                 rows = con.execute("SELECT rowid, sent_at, body FROM messages WHERE room=?"
                                    " AND rowid>? AND fmt=0 ORDER BY sent_at, rowid",
                                    (rid, wm)).fetchall()
                 if not rows:
                     return 0
+                folder = self._room_dir(room_id, info["name"])
                 by_month = {}
                 for _rowid, sent, body in rows:
                     month = time.strftime("%Y-%m", time.localtime(int(sent)))
                     by_month.setdefault(month, []).append(body)
                 mirrors = info.get("mirrors", {})
                 newline = os.linesep.encode()
-                for month, lines in by_month.items():
+                for done, (month, lines) in enumerate(by_month.items()):
                     data = newline.join(lines) + newline
-                    mirrors[month] = self._write_month(folder, month, mirrors.get(month), data, not wm)
+                    try:
+                        mirrors[month] = self._write_month(
+                            folder, month, mirrors.get(month), data, not wm)
+                    except Exception:
+                        # Commit ownership of completed months; rebuild rather than append twice.
+                        if done:
+                            self._put_room(con, room_id, mirrored=0, mirrors=mirrors)
+                        return 0
                 self._put_room(con, room_id, mirrored=max(r[0] for r in rows), mirrors=mirrors)
                 return len(rows)
         except Exception:
@@ -1022,6 +1071,9 @@ class Store:
                                    if p.is_file() and p.suffix != ".enc")
             if os.path.isdir(self.readable):
                 rooms = self._rooms()
+                for room_id, info in rooms.items():
+                    if info.get("mirrors"):
+                        self._remove_mirrors(room_id)
                 for d in os.listdir(self.readable):
                     if "_" in d and d.rpartition("_")[2] in rooms:
                         folder = os.path.join(self.readable, d)
@@ -1032,8 +1084,9 @@ class Store:
                 with contextlib.suppress(OSError):
                     os.rmdir(self.readable)
                     os.rmdir(os.path.dirname(self.readable))
+                kept = set(self.files_kept)
                 self.files_kept.extend(os.path.join(root, f) for root, _, files in os.walk(self.readable)
-                                       for f in files)
+                                       for f in files if os.path.join(root, f) not in kept)
         if target == PLAIN and (changed or pending_files):
             if pending_files:
                 self._convert_files(target)
@@ -1044,6 +1097,21 @@ class Store:
                 self.unconverted = self._pending_files(con, target)
         return changed
 
+    def _remove_mirrors(self, room_id):
+        with self._db(write=True) as con:
+            _, fmt, info = self._room(con, room_id)
+            if fmt != ENC:
+                return
+            folder = self._room_dir(room_id, info["name"])
+            mirrors = info.get("mirrors", {})
+            count = len(mirrors)
+            for month, record in list(mirrors.items()):
+                path = os.path.join(folder, record[0])
+                if self._retire(path, lambda f: self._mirror_hash(f, record)):
+                    del mirrors[month]
+            if len(mirrors) != count:
+                self._put_room(con, room_id, mirrors=mirrors)
+
     def _convert_room(self, rid, target):
         with self._db(write=True) as con:
             r = con.execute("SELECT fmt, info FROM rooms WHERE id=?", (rid,)).fetchone()
@@ -1053,18 +1121,6 @@ class Store:
             room_id = info["room_id"]
             if target == PLAIN:
                 info["mirrored"] = 0
-            elif info.get("mirrors") and os.path.isdir(self.readable):
-                folder = self._room_dir(room_id, info["name"])
-                for month, record in list(info["mirrors"].items()):
-                    path = os.path.join(folder, record[0])
-                    if os.path.islink(path):
-                        continue
-                    with contextlib.suppress(OSError):  # reported in files_kept
-                        with open(path, "rb") as f:
-                            owned = self._mirror_hash(f, record)
-                        if owned:
-                            os.remove(path)
-                            del info["mirrors"][month]
             con.execute("UPDATE rooms SET rkey=?, fmt=?, info=? WHERE id=?",
                         (self._rkey(room_id, target), target,
                          self._pack(info, target, self._aad("room", rid)), rid))
@@ -1120,15 +1176,13 @@ class Store:
                         copy = fo.name
                         self.vault.open_file(tmp, fo, self._aad("file", rid, meta.get("log_id"), n))
                 if self._record_move(rid, mkey, n, room_id, meta, copy, target):
-                    with contextlib.suppress(OSError):
-                        with open(src, "rb") as f:
-                            same = hashlib.file_digest(f, verified.name).digest() == verified.digest()
-                        after = os.stat(src)
-                        if (same and before.st_size == after.st_size
-                                and before.st_mtime_ns == after.st_mtime_ns):
-                            os.remove(src)
-                            continue
-                    if target == PLAIN:
+                    def matches(f):
+                        after = os.fstat(f.fileno())
+                        return (before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns
+                                and hashlib.file_digest(f, verified.name).digest() == verified.digest())
+
+                    self._retire(src, matches)
+                    if target == PLAIN and os.path.lexists(src):
                         self.files_kept.append(src)  # readable leftovers are listed by converge
             except (OSError, ValueError, InvalidTag, zlib.error):
                 continue          # still pending; retry on reopening

@@ -49,6 +49,23 @@ def test_capture_dense_second_cannot_block_newer_rows(store):
     assert store.log_count("101") == len(rows)
 
 
+def test_retry_mirrors_committed_page(env, store):
+    env.acc.set_encryption(False)
+    store.capture("101", source([msg(1)]))
+    rows = [msg(2), msg(3)]
+
+    def fetch(since, *_):
+        if isinstance(since, tuple):
+            raise OSError("second page")
+        return rows
+
+    with pytest.raises(OSError, match="second page"):
+        store.capture("101", fetch, page=2)
+    assert store.capture("101", source(rows)) == []
+    path, = Path(store.readable).rglob("*.jsonl")
+    assert [json.loads(line) for line in path.read_bytes().splitlines()] == [msg(1), *rows]
+
+
 def test_concurrent_writers_and_reader_snapshot(store):
     ready = Barrier(2)
     rows = [msg(i) for i in range(40)]
@@ -232,6 +249,24 @@ def saved_file(env, store):
     return m
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_competing_attachment(env, store, fail):
+    m = dict(msg(1), attachment={"kind": "file", "url": URL})
+    store.set_room_attachments("101", True)
+    store.capture("101", source([m]))
+
+    def late(*args):
+        store.fetch_attachments("101", env.engine.fetch_to_file)
+        if fail:
+            raise OSError("late failure")
+        return env.engine.fetch_to_file(*args)
+
+    store.fetch_attachments("101", late)
+    assert store.read_log("101")[0]["attachment"]["saved"]
+    assert len([p for p in Path(store.files).rglob("*") if p.is_file()]) == 1
+    assert not list(Path(store.tmp).iterdir())
+
+
 def test_export_cleanup(env, store):
     m = saved_file(env, store)
     dest = env.root / "export"
@@ -309,23 +344,105 @@ def test_mirror_retry_after_write_failure(env, store):
     assert store.room_info("101")["mirrored"] > 0
 
 
-def test_rebuild_locked_mirror(env, store):
+def test_retry_second_month(env, store):
+    rows = [msg(1), msg(2, START + 30 * 86400)]
+    store.capture("101", source(rows))
+    write = env.store.Store._write_month
+
+    def fail(st, folder, month, *args):
+        if month == "2024-05":
+            raise OSError("second month")
+        return write(st, folder, month, *args)
+
+    with env.mp.context() as mp:
+        mp.setattr(env.store.Store, "_write_month", fail)
+        env.acc.set_encryption(False)
+    folder = Path(store.readable)
+    first, = folder.rglob("*.jsonl")
+    assert first.name == "2024-04.jsonl"
+    before = first.stat()
+    env.acc.set_encryption(False)
+    assert os.path.samestat(before, first.stat())
+    assert [json.loads(p.read_bytes()) for p in sorted(folder.rglob("*.jsonl"))] == rows
+
+
+def locked_mirror(env, store):
     store.capture("101", source([msg(1)]))
     env.acc.set_encryption(False)
     path, = Path(store.readable).rglob("*.jsonl")
     remove = os.remove
 
     def locked(p):
-        if Path(p) == path:
+        if Path(p).parent == path.parent:  # also block deletion after rename
             raise PermissionError
         remove(p)
 
     with env.mp.context() as mp:
         mp.setattr(os, "remove", locked)
         assert str(path) in env.server.settings(encrypt_logs="on")["files_kept"]
+    return path
+
+
+def test_rebuild_locked_mirror(env, store):
+    path = locked_mirror(env, store)
     store.capture("101", source([msg(2)]))
     env.acc.set_encryption(False)
     assert [json.loads(line) for line in path.read_bytes().splitlines()] == [msg(1), msg(2)]
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_retry_locked_mirror(env, store, restart):
+    path = locked_mirror(env, store)
+    if restart:
+        env.acc.store("orbit-a")
+    else:
+        assert env.server.settings(encrypt_logs="on")["rooms_converted"] == 0
+    assert not path.exists()
+
+
+def test_keep_both_saves_on_retry(env, store):
+    path = locked_mirror(env, store)
+    path.write_bytes(b"first edit")
+    rename = os.rename
+
+    def save_again(src, dest):
+        rename(src, dest)
+        if Path(src) == path:
+            path.write_bytes(b"second edit")
+
+    env.mp.setattr(os, "rename", save_again)
+    kept = env.server.settings(encrypt_logs="on")["files_kept"]
+    assert path.read_bytes() == b"second edit"
+    assert sorted(Path(p).read_bytes() for p in kept) == [b"first edit", b"second edit"]
+
+
+@pytest.mark.parametrize("operation", ["delete", "rebuild", "attachment"])
+def test_save_at_last_rename(env, store, operation):
+    if operation == "rebuild":
+        path = locked_mirror(env, store)
+        store.capture("101", source([msg(2)]))
+    else:
+        env.acc.set_encryption(False)
+        if operation == "attachment":
+            saved_file(env, store)
+            path, = Path(store.readable).rglob("*luna.txt")
+        else:
+            store.capture("101", source([msg(1)]))
+            path, = Path(store.readable).rglob("*.jsonl")
+    remove, rename, replace = os.remove, os.rename, os.replace
+
+    def save(p, action, *args):
+        if Path(p) == path:
+            path.write_bytes(b"user edit")
+        return action(*args)
+
+    with env.mp.context() as mp:
+        mp.setattr(os, "remove", lambda p: save(p, remove, p))
+        mp.setattr(os, "replace", lambda a, b: save(b, replace, a, b))
+        mp.setattr(os, "rename", lambda a, b: save(a, rename, a, b))
+        result = env.server.settings(encrypt_logs=str(operation != "rebuild"))
+    assert path.read_bytes() == b"user edit"
+    assert str(path) in result["files_kept"]
 
 
 @pytest.mark.parametrize("on", [True, False])
@@ -387,6 +504,32 @@ def test_legacy_key_required(env, missing):
     assert key.exists() != missing
     saved, = env.data.glob("accounts/*/logs/101.jsonl")
     assert saved.read_bytes() == original
+
+
+@pytest.mark.parametrize("existing", ["missing", "wrong", "startup"])
+def test_restore_legacy_only(env, existing):
+    key = Path(env.acc.vault.key_path)
+    master, nonce = os.urandom(32), os.urandom(12)
+    ct = AESGCM(master).encrypt(nonce, json.dumps(msg(1)).encode(), None)
+    logs = env.data / "accounts/orbit-a/logs"
+    logs.mkdir(parents=True)
+    (logs / "101.jsonl").write_bytes(b"E1:broken\nE1:" + base64.b64encode(nonce + ct))
+    if existing == "missing":
+        with pytest.raises(env.vault.KeyMissing):
+            env.acc.restore_key(os.urandom(32))
+        assert not key.exists()
+    else:
+        key.write_bytes(dpapi(os.urandom(32), True))
+        if existing == "startup":
+            with pytest.raises(env.vault.KeyMissing):
+                env.acc.ensure_settings()
+                env.acc.set_registered("orbit-a")
+                env.acc.store("orbit-a")
+    env.acc.restore_key(master)
+    with pytest.raises(FileExistsError):
+        env.acc.restore_key(os.urandom(32))
+    env.acc.set_registered("orbit-a")
+    assert env.acc.store("orbit-a").read_log("101") == [msg(1)]
 
 
 def test_repeat_encryption_request(env, store):
