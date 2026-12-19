@@ -508,6 +508,10 @@ class Store:
             elif row[0] != check:
                 raise KeyMissing("This account's saved chats were encrypted with a "
                                  "different key. Restore the right key (restore_key).")
+            for blob, in con.execute("SELECT info FROM rooms WHERE fmt=0"):
+                info = json.loads(blob)
+                if info.get("mirrored") and "mirrors" not in info:
+                    self._adopt_mirrors(info["room_id"])
         finally:
             con.close()
 
@@ -1016,6 +1020,39 @@ class Store:
                 os.remove(tmp.name)
             raise
 
+    @staticmethod
+    def _mirror_months(rows):
+        by_month = {}
+        for _rowid, sent, body in rows:
+            month = time.strftime("%Y-%m", time.localtime(int(sent)))
+            by_month.setdefault(month, []).append(body)
+        newline = os.linesep.encode()
+        for month, lines in by_month.items():
+            yield month, newline.join(lines) + newline
+
+    def _adopt_mirrors(self, room_id):
+        """Released stores recorded only the watermark. Never reconsider a rejected file."""
+        with self._db(write=True) as con:
+            rid, fmt, info = self._room(con, room_id)
+            wm = info.get("mirrored")
+            if fmt != PLAIN or not wm or "mirrors" in info:
+                return  # another opener got here first
+            mirrors = {}
+            rows = con.execute("SELECT rowid, sent_at, body FROM messages WHERE room=?"
+                               " AND rowid<=? AND fmt=0 ORDER BY sent_at, rowid", (rid, wm))
+            with contextlib.suppress(OSError):
+                folder = Path(self._room_dir(room_id, info["name"]))
+                for month, data in self._mirror_months(rows):
+                    path = folder / (month + ".jsonl")
+                    with contextlib.suppress(OSError):
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        with path.open("rb") as f:
+                            if f.read(len(data) + 1) != data:
+                                continue
+                        mirrors[month] = [path.name, len(data), hashlib.sha256(data).hexdigest()]
+            self._put_room(con, room_id, mirrors=mirrors)
+
     def mirror(self, room_id):
         """Mirror failures must not abort capture; retry from the watermark."""
         if self._target() != PLAIN:
@@ -1033,14 +1070,8 @@ class Store:
                 if not rows:
                     return 0
                 folder = self._room_dir(room_id, info["name"])
-                by_month = {}
-                for _rowid, sent, body in rows:
-                    month = time.strftime("%Y-%m", time.localtime(int(sent)))
-                    by_month.setdefault(month, []).append(body)
                 mirrors = info.get("mirrors", {})
-                newline = os.linesep.encode()
-                for done, (month, lines) in enumerate(by_month.items()):
-                    data = newline.join(lines) + newline
+                for done, (month, data) in enumerate(self._mirror_months(rows)):
                     try:
                         mirrors[month] = self._write_month(
                             folder, month, mirrors.get(month), data, not wm)

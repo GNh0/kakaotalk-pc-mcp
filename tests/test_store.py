@@ -296,6 +296,39 @@ def test_user_files(env, store, on):
     assert (folder / "2024-04.jsonl").exists() != on
 
 
+@pytest.mark.parametrize("first", ["capture", "encrypt", "reopen"])
+def test_released_mirrors(env, store, first):
+    env.acc.set_encryption(False)
+    rows = [msg(1, START - 31 * 86400), dict(msg(2), text="달"), msg(3)]
+    # Released stores saved the watermark but no per-file records.
+    store._write_batch("101", rows)
+    with store._db(write=True) as con:
+        store._put_room(con, "101", mirrored=len(rows))
+    folder = Path(store._room_dir("101", "101"))
+    march, april = folder / "2024-03.jsonl", folder / "2024-04.jsonl"
+    edited = json.dumps(dict(rows[0], text="row X")) + "\n"
+    march.write_text(edited, encoding="utf-8")
+    april.write_text("".join(json.dumps(m, ensure_ascii=False) + "\n" for m in rows[1:]),
+                     encoding="utf-8")
+
+    if first == "capture":
+        store._write_batch("101", [msg(4)])  # committed but not mirrored yet
+        upgraded = env.acc.store("orbit-a")
+        upgraded.capture("101", source([msg(5)]))
+        assert not (folder / "2024-04 (2).jsonl").exists()
+        assert [json.loads(line) for line in april.read_bytes().splitlines()] == [
+            *rows[1:], msg(4), msg(5)]
+    elif first == "reopen":
+        env.acc.store("orbit-a")
+        # A rejected file stays unmanaged even if later restored byte for byte.
+        edited = json.dumps(rows[0]) + "\n"
+        march.write_text(edited, encoding="utf-8")
+    result = env.server.settings(encrypt_logs="on")
+    assert not april.exists()
+    assert march.read_text(encoding="utf-8") == edited
+    assert result["files_kept"] == [str(march)]
+
+
 def test_same_month_user_file(env, store):
     store.capture("101", source([msg(1)]))
     path = Path(store._room_dir("101", "101")) / "2024-04.jsonl"
