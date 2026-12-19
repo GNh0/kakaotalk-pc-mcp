@@ -136,8 +136,8 @@ def _urls(att):
 
 def _checksum(att, n):
     if att.get("kind") == "images":
-        hashes = att.get("sha1s")
-        return hashes[n] if hashes else None
+        hashes = att.get("sha1s") or []
+        return hashes[n] if n < len(hashes) else None
     return att.get("sha1")
 
 
@@ -145,9 +145,7 @@ def _expected(att, n):
     if att.get("kind") != "images":
         return _checksum(att, n), att.get("size")
     sizes = att.get("sizes") or []
-    hashes = att.get("sha1s") or []
-    return (_checksum(att, n) if n < len(hashes) else None,
-            sizes[n] if n < len(sizes) else None)
+    return _checksum(att, n), sizes[n] if n < len(sizes) else None
 
 
 def _nice_name(meta, n, stamp=None):
@@ -364,6 +362,38 @@ class Accounts:
     def all_stores(self):
         return [(k, self._any_store(k)) for k, e in self._all().items() if e.get("dir")
                 or os.path.isdir(os.path.join(self.base, "accounts", k))]
+
+    def inspect_stores(self):
+        """Check existing stores without opening a Store or creating SQLite sidecars."""
+        target = ENC if self.settings()["encrypt_logs"] else PLAIN
+        pending, bad_rows = set(), 0
+        for key, entry in self._all().items():
+            folder = Path(self.base, "accounts", entry.get("dir") or key)
+            if not entry.get("dir") and not folder.is_dir():
+                continue
+            db = folder / "store.db"
+            if not entry.get("dir") or any((folder / p).exists() for p in
+                                           ("logs", "watchlist.json", "state.json")):
+                pending.add("migration")
+            if not db.is_file():
+                pending.add("store setup")
+                continue
+            # Immutable reads ignore WAL, so don't certify an uncheckpointed store.
+            wal = folder / "store.db-wal"
+            if wal.exists() and wal.stat().st_size:
+                pending.add("WAL")
+                continue
+            uri = db.absolute().as_uri() + "?mode=ro&immutable=1"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as con:
+                row = con.execute("SELECT v FROM meta WHERE k='check'").fetchone()
+                if row != (self.vault.check_value(),):
+                    raise KeyMissing("Saved chats do not match this key.")
+                bad_rows += con.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+                if con.execute("SELECT 1 FROM rooms WHERE fmt!=? UNION ALL "
+                               "SELECT 1 FROM attachments WHERE state='saved' AND file_fmt!=?",
+                               (target, target)).fetchone():
+                    pending.add("conversion")
+        return bad_rows, pending
 
     def set_encryption(self, on, cache=None):
         self.set_settings(encrypt_logs=bool(on))

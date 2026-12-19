@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sys
 from datetime import datetime
@@ -76,10 +77,47 @@ def test_native_import(env):
     assert sys.modules["server"] is env.server
 
 
-@pytest.mark.xfail(strict=True, reason="First registration calls note before the registry entry exists")
 def test_default_profile_label(env):
     user(env)
     assert env.server.register_account()["account"] == "루미"
+    assert env.acc.label("orbit-a") == "루미"
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_download_account_boundary(env, tracked):
+    user(env)
+    s = env.server
+    s.register_account("Nova")
+    if tracked:
+        s.track("101")
+        s.sync()
+    user(env, "orbit-b")
+    s.register_account("Nova")
+    for label in ("Nova", "missing", "nov"):
+        with pytest.raises(RuntimeError, match="No saved copy"):
+            s.download_attachment("101", 3, account=label)
+    assert not env.downloads
+    assert s.download_attachment("101", 3, account="(2)")["source"] == "link"
+    env.pid = None
+    with pytest.raises(RuntimeError, match="No saved copy"):
+        s.download_attachment("101", 3, account="Nova(2)")
+
+
+def test_backup_key_failure(env):
+    path = env.root / "backup.ktrk"
+    with pytest.raises(ValueError, match="at least 8"):
+        env.server.backup_key(str(path), "short")
+    assert not path.exists()
+
+    def fail(fd):
+        assert not path.exists()
+        raise OSError("disk full")
+
+    before = set(env.root.iterdir())
+    env.mp.setattr(env.vault.os, "fsync", fail)
+    with pytest.raises(OSError, match="disk full"):
+        env.server.backup_key(str(path))
+    assert set(env.root.iterdir()) == before
 
 
 def test_store_reuse_and_labels(env, store):
@@ -97,10 +135,11 @@ def test_store_reuse_and_labels(env, store):
         env.acc.label.assert_called_once_with("orbit-a")
 
 
-def test_multi_photo_names(env, store):
+@pytest.mark.parametrize("hashes", [[], [hashlib.sha1(FILE).hexdigest()]])
+def test_multi_photo_names(env, store, hashes):
     user(env)
     s = env.server._get_session()
-    m = dict(log_id=6, sent_at=START, attachment={"kind": "images", "urls": [URL, URL]})
+    m = dict(log_id=6, sent_at=START, attachment={"kind": "images", "urls": [URL, URL], "sha1s": hashes})
     env.mp.setattr(s, "messages", lambda *a, **kw: [m])
     live = env.server.download_attachment("101", 6, str(env.root))["paths"]
     assert [Path(p).name for p in live] == ["2024-04-15_1000_사진_1.bin", "2024-04-15_1000_사진_2.bin"]

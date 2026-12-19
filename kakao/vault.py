@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import struct
+import tempfile
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -61,17 +62,21 @@ def _derive(master, label):
                 info=b"kakaotalk-pc-mcp/" + label).derive(master)
 
 
-def _write_key(path, data, replace=False):
-    tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+def _write_key(path, data, replace=False, keep_existing=False):
+    """Write `path` atomically. An existing file is replaced only with
+    `replace`; with `keep_existing` it wins silently (a concurrent first start
+    keeps the key written first), otherwise FileExistsError is raised."""
+    tmp = tempfile.NamedTemporaryFile(dir=os.path.dirname(path) or ".", delete=False)
     try:
-        (os.replace if replace else os.rename)(tmp, path)
-    except FileExistsError:
-        os.remove(tmp)
-        raise
+        with tmp:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        (os.replace if replace else os.rename)(tmp.name, path)
+    except OSError as e:
+        os.remove(tmp.name)
+        if not (keep_existing and isinstance(e, FileExistsError)):
+            raise
 
 
 class Vault:
@@ -87,7 +92,7 @@ class Vault:
         """Make a new key. Callers must first make sure no encrypted data
         exists (see Accounts)."""
         try:
-            _write_key(self.key_path, _dpapi(os.urandom(32), True))
+            _write_key(self.key_path, _dpapi(os.urandom(32), True), keep_existing=True)
         except FileExistsError:
             pass                      # another process made it first: use theirs
         self._aes = None

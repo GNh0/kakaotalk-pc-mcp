@@ -99,6 +99,67 @@ def test_install_hosts_and_doctor(env, capsys):
     assert list(config.parent.glob("config.toml.bak-*"))
 
 
+def test_doctor_empty_args(env, capsys):
+    Path(env.install.CLAUDE).write_text('{"mcpServers":{"kakaotalk":{"args":[]}}}', encoding="utf-8")
+    assert env.install.main(["doctor"]) == 1
+    assert "FAIL Claude MCP" in capsys.readouterr().out
+
+
+def test_doctor_no_migration(env, capsys):
+    user(env)
+    old = Path(env.paths.LEGACY)
+    env.data.rename(old)
+    (old / "marker").write_bytes(b"old")
+    assert env.install.main(["doctor"]) == 1
+    assert not env.data.exists() and (old / "marker").read_bytes() == b"old"
+    assert str(old) in capsys.readouterr().out
+
+
+def test_doctor_no_conversion(env, store, capsys):
+    user(env)
+    store.track("101")
+    env.acc.set_settings(encrypt_logs=False)
+    old = Path(store.base) / "watchlist.json"
+    old.write_bytes(b"{}")
+
+    def files():
+        return {p: p.read_bytes() for p in env.data.rglob("*") if p.is_file()}
+
+    before = files()
+    code = env.install.main(["doctor"])
+    assert files() == before
+    out = capsys.readouterr().out
+    assert code == 1 and "migration" in out and "conversion" in out
+
+
+def test_doctor_store_checks(env, store, capsys):
+    user(env)
+    with store._db() as reader:
+        reader.execute("SELECT count(*) FROM rooms").fetchone()
+        store.track("101")
+        assert env.install.main(["doctor"]) == 1
+        assert "WAL" in capsys.readouterr().out
+    logs = Path(store.base) / "logs"
+    logs.mkdir()
+    (logs / "101.jsonl").write_bytes(b"broken")
+    store.import_legacy()
+    assert env.install.main(["doctor"]) == 0
+    assert "1 unreadable" in capsys.readouterr().out
+    key = Path(store.vault.key_path)
+    key.rename(env.root / "old.key")
+    assert env.install.main(["doctor"]) == 1
+    assert "restore_key" in capsys.readouterr().out and not key.exists()
+
+
+def test_doctor_leftover_backup(env, store, capsys):
+    user(env)
+    backup = Path(env.paths.LEGACY + ".moved-20240415100000")
+    backup.mkdir()
+    code = env.install.main(["doctor"])
+    assert str(backup) in capsys.readouterr().out and code == 1
+    assert backup.is_dir()
+
+
 def test_install_task_commands_and_disabled_refresh(env, capsys):
     env.commands.return_value = subprocess.CompletedProcess([], 0, b"<Enabled>false</Enabled>")
     assert env.install.main(["sync-on"]) == 0
@@ -141,28 +202,50 @@ def test_sync_cli(env, capsys):
     assert "room 1 +1; room 2 skip(not readable now" in capsys.readouterr().out
 
 
-def test_watcher_one_cycle(env, capsys):
+def test_watcher_out_help(env, capsys):
+    with pytest.raises(SystemExit) as exit:
+        env.watcher.main(["--help"])
+    assert exit.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    for word in ("plaintext", "messages", "account", "room", "encrypt_logs"):
+        assert word in help_text
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_watcher_one_cycle(env, capsys, retry):
     chat = user(env)
     env.server.register_account("Nova")
     env.server.track("101")
     env.server.settings(save_attachments="on")
     ticks = []
+    if retry:
+        capture = env.store.Store.capture
+
+        def fail_once(*args):
+            if len(ticks) == 1:
+                raise OSError("busy")
+            return capture(*args)
+
+        env.mp.setattr(env.store.Store, "capture", fail_once)
 
     class Done(Exception):
         pass
 
     def step(seconds):
-        if ticks:
+        if len(ticks) == 1 + retry:
             raise Done
         ticks.append(seconds)
-        os.utime(chat / "chatLogs_101.edb-wal", (START + 180,) * 2)
+        if len(ticks) == 1:
+            os.utime(chat / "chatLogs_101.edb-wal", (START + 180,) * 2)
 
     env.mp.setattr(env.watcher, "time", SimpleNamespace(sleep=step))
     with pytest.raises(Done):
         env.watcher.main(["--interval", "0.2"])
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    assert ticks == [0.2]
+    assert ticks == [0.2] * (1 + retry)
     assert events[0]["event"] == "watching" and events[0]["rooms"] == ["101"]
+    if retry:
+        assert events.pop(1)["event"] == "unreadable"
     assert [e["log_id"] for e in events[1:] if e["event"] == "message"] == [1, 2, 3, 4]
     assert all(e["account"] == "Nova" for e in events)
     assert env.acc.store("orbit-a").read_log("101")[2]["attachment"]["saved"]

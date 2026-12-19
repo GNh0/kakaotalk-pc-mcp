@@ -18,6 +18,7 @@ from kakao.rooms import any_matches, matches, split_rooms
 from kakao.store import (FILE_TIME, KINDS, TIME_FORMAT, Accounts, _checksum, _ext,
                          _nice_name, _unique, _urls, safe_name)
 from kakao.task import scheduled_capture_on
+from kakao.vault import _write_key
 
 mcp = MCPServer("kakaotalk-local")
 
@@ -156,8 +157,8 @@ def register_account(label: str = "") -> dict:
     """Enable reading and logging only after the user confirms the logged-in account is theirs.
     Optional label overrides the profile nickname when known."""
     s = _get_session(require_registered=False)
-    _ACC.note(s.account, s.own_name())
     _ACC.set_registered(s.account, True)
+    _ACC.note(s.account, s.own_name())
     if label.strip():
         _ACC.set_label(s.account, label.strip())
     return _with_setup({"account": _ACC.label(s.account), "registered": True})
@@ -251,9 +252,10 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
     """Save a message's image, video or file unencrypted under a readable name in save_dir
     (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from
     read_room or read_log. Uses a saved copy when there is one (works after the link expired
-    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the
-    live link of that message among the logged-in account's latest 2,000 messages while the
-    link is valid, up to 200 MB per file. Returns the saved paths."""
+    and with KakaoTalk closed). Otherwise downloads the message's live link, found among the
+    logged-in account's latest 2,000 messages, while the link is valid, up to 200 MB per file.
+    With account, only that account's saved copies are used, and the live link only when that
+    account is the one logged in. Returns the saved paths."""
     save_dir = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
                                         "kakao_media")
     hit = _one_tracked(room, account)
@@ -264,7 +266,16 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
             paths = st.export_attachment(rid, m, save_dir)
             if paths:
                 return {"paths": paths, "source": "saved copy"}
-    s = _get_session()
+    try:
+        s = _get_session()
+    except RuntimeError as e:
+        if account.strip():
+            raise RuntimeError("No saved copy. %s" % e) from None
+        raise
+    if account.strip():
+        selected = [key] if hit else _account_keys(account)
+        if selected != [s.account]:
+            raise RuntimeError("No saved copy; check the account and current login.")
     rid = _resolve_room(s, room)
     target = None
     for m in s.messages(rid, limit=2000):
@@ -326,11 +337,13 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
              attachment_types: str | list[str] = "", max_attachment_mb: int = 0,
              room: str = "", account: str = "") -> dict:
     """Show or change settings only on user request or answer. Omit to keep values.
-    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts logs and saved files
-    (on by default; off: readable database, monthly JSONL and named files). Check files_kept
-    and attachments_unconverted. save_attachments can fetch older media now.
-    With room (saved ID or partial name, optional account), only save_attachments applies
-    to that room; 'default' follows the general setting.
+    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts everything already
+    saved (on, the default: only this Windows user can open the logs; off: a readable database,
+    monthly JSONL files and attachments under their own names). Report files_kept (files the
+    user added, left in place) and attachments_unconverted (missing or unreadable) to the user.
+    save_attachments turns attachment copies on or off and can fetch older media now. With room
+    (a saved room's ID or part of its name, optional account) only save_attachments applies, to
+    that room; 'default' follows the general setting.
     Globally, attachment_types accepts image, file, video as an array or comma/space list.
     Positive max_attachment_mb skips larger files."""
     out = {}
@@ -411,8 +424,7 @@ def backup_key(save_path: str, password: str = "") -> dict:
     if os.path.isdir(path):
         path = os.path.join(path, "kakaotalk-pc-mcp-key-recovery.ktrk")
     path = _unique(path)
-    with open(path, "wb") as f:
-        f.write(_ACC.vault.export_recovery(password, _ACC.registered()))
+    _write_key(path, _ACC.vault.export_recovery(password, _ACC.registered()))
     return {"file": path, "password": bool(password),
             "note": ("Keep both file and password for recovery." if password
                      else "This file unlocks the logs. Keep it safe and separate.")}
@@ -420,9 +432,11 @@ def backup_key(save_path: str, password: str = "") -> dict:
 
 @mcp.tool()
 def restore_key(path: str, password: str = "") -> dict:
-    """Restore the log key after copying back the data folder. Supply the file's password if set.
-    If it lists accounts, log in to one of them. Only a verified recovery file can replace
-    a key that cannot open the saved data."""
+    """Restore the log key from a recovery file made by backup_key, after the data folder was
+    copied back (new Windows install or another PC). Pass password when the file has one. When
+    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list
+    need no login. A key that opens the saved logs is never replaced; a key that cannot open
+    them is replaced only by a recovery file that does."""
     with open(path, "rb") as f:
         master, accounts = _ACC.vault.read_recovery(f.read(), password)
     if accounts:
@@ -479,8 +493,7 @@ def _resolve_any(s, query):
     raise RuntimeError("No match for '%s'. Check the room ID or name." % query)
 
 
-def _one_tracked(query, account="", stores=None):
-    stores = {} if stores is None else stores
+def _account_keys(account):
     keys = _ACC.registered()
     a = account.strip().lower()
     if a:
@@ -488,7 +501,12 @@ def _one_tracked(query, account="", stores=None):
         labels = {k: _ACC.label(k).lower() for k in keys}
         keys = ([k for k in labels if labels[k] == a] or
                 [k for k in labels if a in labels[k]])
-    hits = matches(query, ((rid, name, k) for k in keys
+    return keys
+
+
+def _one_tracked(query, account="", stores=None):
+    stores = {} if stores is None else stores
+    hits = matches(query, ((rid, name, k) for k in _account_keys(account)
                            for rid, name in _ACC.store(k, stores).watchlist().items()))
     if not hits:
         return None

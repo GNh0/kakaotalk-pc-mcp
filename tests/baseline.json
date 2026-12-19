@@ -128,7 +128,7 @@
       },
       {
         "name": "download_attachment",
-        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Uses a saved copy when there is one (works after the link expired\n    and with KakaoTalk closed; account chooses among saved copies). Otherwise downloads the\n    live link of that message among the logged-in account's latest 2,000 messages while the\n    link is valid, up to 200 MB per file. Returns the saved paths.",
+        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Uses a saved copy when there is one (works after the link expired\n    and with KakaoTalk closed). Otherwise downloads the message's live link, found among the\n    logged-in account's latest 2,000 messages, while the link is valid, up to 200 MB per file.\n    With account, only that account's saved copies are used, and the live link only when that\n    account is the one logged in. Returns the saved paths.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -155,7 +155,7 @@
       },
       {
         "name": "settings",
-        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts logs and saved files\n    (on by default; off: readable database, monthly JSONL and named files). Check files_kept\n    and attachments_unconverted. save_attachments can fetch older media now.\n    With room (saved ID or partial name, optional account), only save_attachments applies\n    to that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
+        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts everything already\n    saved (on, the default: only this Windows user can open the logs; off: a readable database,\n    monthly JSONL files and attachments under their own names). Report files_kept (files the\n    user added, left in place) and attachments_unconverted (missing or unreadable) to the user.\n    save_attachments turns attachment copies on or off and can fetch older media now. With room\n    (a saved room's ID or part of its name, optional account) only save_attachments applies, to\n    that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -225,7 +225,7 @@
       },
       {
         "name": "restore_key",
-        "description": "Restore the log key after copying back the data folder. Supply the file's password if set.\n    If it lists accounts, log in to one of them. Only a verified recovery file can replace\n    a key that cannot open the saved data.",
+        "description": "Restore the log key from a recovery file made by backup_key, after the data folder was\n    copied back (new Windows install or another PC). Pass password when the file has one. When\n    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list\n    need no login. A key that opens the saved logs is never replaced; a key that cannot open\n    them is replaced only by a recovery file that does.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -419,7 +419,7 @@
       "tool": "register_account",
       "args": {},
       "result": {
-        "account": "계정-orbit-",
+        "account": "루미",
         "registered": true,
         "setup_question": "First-time settings are not chosen. Ask the user once, in one question: 1) Save attachments with the logs? KakaoTalk's links expire (images in about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each and videos off (videos take the most space). Apply with settings(save_attachments='on' or 'off', plus attachment_types or max_attachment_mb for other limits). 2) A recovery file for the log key? None (default; enough unless they keep a copy of the data folder elsewhere), a key file (whoever holds it can open the logs; keep it apart from any copy of them) or a password-protected file (safest; the password passes through this chat). Make one with backup_key only if they pick it."
       }

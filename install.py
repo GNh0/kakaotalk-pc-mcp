@@ -24,6 +24,7 @@ up the change.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -269,9 +270,9 @@ def _doctor():
         try:
             with open(path, encoding="utf-8") as f:
                 ent = (json.load(f).get("mcpServers") or {}).get(NAME)
-        except (OSError, ValueError):
-            ent = None
-        target = (ent or {}).get("args", [""])[0].replace("\\", "/")
+            target = ent["args"][0].replace("\\", "/")
+        except (OSError, ValueError, TypeError, LookupError, AttributeError):
+            target = ""
         line(target.lower() == SERVER.lower(), "%s MCP registered to this folder" % label,
              "python install.py add, then fully restart %s" % label)
     if os.path.isfile(CODEX):
@@ -285,25 +286,30 @@ def _doctor():
         if os.path.isdir(os.path.dirname(root)):
             same = os.path.isfile(dest) and open(dest, "rb").read() == open(SKILL_SRC, "rb").read()
             line(same, "%s skill up to date" % label, "python install.py add")
+    left = paths.legacy_leftovers()
+    if left:
+        line(False, "old data folder: %s" % left, "exclude it before sharing; check migration")
+    else:
+        line(True, "no data left in the old folder")
+    for backup in glob.glob(glob.escape(paths.LEGACY) + ".moved-*"):
+        line(False, "old data backup: %s" % backup, "keep it private; exclude it before sharing")
+    ud = None
     try:
         from kakao import engine
-        from kakao.store import Accounts
         pid = engine.find_kakao_pid()
         line(pid is not None, "KakaoTalk running", "start KakaoTalk and log in")
         ud = engine.find_user_dir()
         line(ud is not None, "KakaoTalk user folder found", "log in to KakaoTalk once")
-        if ud:
-            key = os.path.basename(os.path.normpath(ud))
-            line(Accounts(paths.data_dir()).is_registered(key),
-                 "logged-in account registered",
-                 "only if it is the user's OWN account: after restart, call the "
-                 "register_account tool")
     except Exception as e:
         line(False, "engine import", str(e))
     try:
-        acc = Accounts(paths.data_dir())
+        from kakao.store import Accounts
+        data = paths.default_dir()
+        print("INFO data folder: %s" % data)
+        if not os.path.isdir(data):
+            raise FileNotFoundError("data folder missing; run python install.py add")
+        acc = Accounts(data)
         st = acc.settings()
-        print("INFO data folder: %s" % acc.base)
         print("INFO logs: %s; attachments: %s" % (
             "encrypted" if st["encrypt_logs"] else "plain text",
             {True: "saved (%s, up to %d MB)" % (", ".join(st["attachment_types"]),
@@ -311,17 +317,20 @@ def _doctor():
              False: "not saved",
              None: "not chosen yet (ask the user once, then the settings tool)"}
             [st["save_attachments"]]))
-        left = paths.legacy_leftovers()
-        line(not left, "no data left in the old folder",
-             "restart the AI apps (an old server may still write to %s), then "
-             "python install.py add" % left)
         try:
-            stores = acc.all_stores()
-            line(True, "saved logs open with this Windows user's key")
-            bad_rows = 0
-            for _k, store in stores:
-                with store._db() as con:
-                    bad_rows += con.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+            if ud:
+                key = os.path.basename(os.path.normpath(ud))
+                line(acc.is_registered(key), "logged-in account registered",
+                     "only if it is the user's OWN account: after restart, call the "
+                     "register_account tool")
+            bad_rows, pending = acc.inspect_stores()
+            if "WAL" in pending:
+                line(False, "unverified logs (active WAL)", "close capture clients and retry")
+                pending.remove("WAL")
+            elif "store setup" not in pending:
+                line(True, "saved logs open with this Windows user's key")
+            if pending:
+                line(False, "pending " + ", ".join(sorted(pending)), "python install.py add")
             if bad_rows:
                 print("INFO %d unreadable old log line(s) kept aside (quarantine)" % bad_rows)
         except Exception as e:
