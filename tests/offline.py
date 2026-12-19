@@ -89,7 +89,7 @@ def offline():
 
         env = SimpleNamespace(root=root, home=home, data=data, mp=mp, commands=commands,
                               paths=paths, engine=engine, store=store, vault=vault,
-                              pid=-123, scans=[], downloads=[])
+                              pid=-123, scans=[], lookups=[], downloads=[])
 
         class Scanner:
             def __init__(self, pid):
@@ -97,6 +97,7 @@ def offline():
                 env.scans.append(pid)
 
             def find_keys(self, targets):
+                env.lookups.append(sorted(targets))
                 return {name: KEYS[name] for name, path in targets.items()
                         if name != "103" and Path(path).is_relative_to(home) and name in KEYS}
 

@@ -189,6 +189,21 @@ def test_session_cache_and_paging(env):
         session.messages("999")
 
 
+def test_unreadable_room_checked_once_per_snapshot(env):
+    """A room without a key in memory must not cost a full key pass on every call."""
+    user(env)
+    session = env.engine.KakaoSession()
+    session.own_name()                  # first lookup covers every file in one pass
+    for _ in range(3):
+        session.readable_rooms()
+        session.messages("101", 1)
+    assert len(env.scans) == 1 and len(env.lookups) == 1
+    assert "103" in env.lookups[0] and "TalkUserDB" in env.lookups[0]
+    with pytest.raises(RuntimeError, match="not readable"):
+        session.messages("103")         # an explicit read still takes a new snapshot
+    assert len(env.scans) == 2 and len(env.lookups) == 2
+
+
 @pytest.mark.parametrize("code", [403, 404, 410])
 def test_expired_link(env, code):
     user(env)

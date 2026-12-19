@@ -280,6 +280,7 @@ class KakaoSession:
         # opaque per-account key (the user folder name); labels live in the store
         self.account = os.path.basename(os.path.normpath(self.user_dir))
         self._keys = {}          # name -> key  (name: room id or db basename)
+        self._tried = set()      # names already checked against the current snapshot
         self._scanner = None
         self._scan_at = 0.0      # when the memory snapshot was taken
         self._names = None       # userId -> display name
@@ -291,6 +292,7 @@ class KakaoSession:
         if self._scanner is None or refresh:
             self._scan_at = time.time()
             self._scanner = KeyScanner(self.pid)
+            self._tried = set()
         return self._scanner
 
     def _unknown_room_active_since_scan(self, files):
@@ -311,12 +313,25 @@ class KakaoSession:
     def _chatlog_path(self, rid):
         return os.path.join(self.chat_dir, "chatLogs_%s.edb" % rid)
 
+    def _all_targets(self):
+        targets = self.list_chatlog_files()
+        for name, path in (("TalkUserDB", os.path.join(self.user_dir, "TalkUserDB.edb")),
+                           ("chatListInfo", os.path.join(self.chat_dir, "chatListInfo.edb"))):
+            if os.path.exists(path):
+                targets[name] = path
+        return targets
+
     def resolve_keys(self, names, refresh=False):
-        """Reuse the session scan unless new activity requires a refresh."""
-        need = {n: p for n, p in names.items() if n not in self._keys}
-        if need:
-            got = self.scanner(refresh=refresh).find_keys(need)
-            self._keys.update(got)
+        """A snapshot never changes, so each name is checked against it once.
+        A pass costs the same for one file or all of them, so every unchecked
+        file goes in the same pass."""
+        if any(n not in self._keys for n in names):
+            scanner = self.scanner(refresh=refresh)
+            if any(n not in self._keys and n not in self._tried for n in names):
+                need = {n: p for n, p in {**self._all_targets(), **names}.items()
+                        if n not in self._keys and n not in self._tried}
+                self._keys.update(scanner.find_keys(need))
+                self._tried.update(need)
         return {n: self._keys[n] for n in names if n in self._keys}
 
     def key_for(self, name, path, refresh=False):
