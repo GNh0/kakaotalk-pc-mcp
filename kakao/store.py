@@ -314,12 +314,11 @@ class Accounts:
         return [k for k, e in self._all().items() if e.get("registered")]
 
     def registered_labels(self):
-        """Display keys for reports must not fall back to a folder ID."""
+        """Report keys use the same label as every other tool (released format)."""
         acc = self._all()
         for key, entry in acc.items():
             if entry.get("registered"):
-                named = entry.get("label") or entry.get("name")
-                yield key, self._label(key if named else None, acc)
+                yield key, self._label(key, acc)
 
     def label(self, key):
         return self._label(key, self._all() if key else {})

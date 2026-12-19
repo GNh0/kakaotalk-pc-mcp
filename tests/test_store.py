@@ -466,13 +466,17 @@ def test_recover_wrong_key(env, store, encrypted):
 
 
 def test_unnamed_account_keys(env):
-    env.acc.set_registered("aurora")
-    st = env.acc.store("aurora")
+    """Unnamed accounts keep the released short label, the same one other tools show."""
+    env.acc.set_registered("aurora-orbit-7")
+    st = env.acc.store("aurora-orbit-7")
     st.track("101", "Moon")
     st.capture("101", source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
     accounts = env.server.usage()["accounts"]
     saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
-    assert accounts and saved and "aurora" not in json.dumps([accounts, saved])
+    label = env.acc.label("aurora-orbit-7")
+    assert label == "계정-aurora" and list(accounts) == [label]
+    assert list(saved) == [label + " / Moon"]
+    assert "aurora-orbit-7" not in json.dumps([accounts, saved], ensure_ascii=False)
 
 
 def test_duplicate_names(env, store):
