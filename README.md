@@ -10,90 +10,85 @@ no focus stealing, no "read" receipts. It decrypts everything itself, so any
 MCP client (Claude Code, Codex, Antigravity) just calls a tool and gets back
 plaintext: rooms, sender names, message text, and attachment download URLs.
 
-It also installs a small agent skill that tells the AI how to use the tools.
+The installer can also add a small skill that guides the AI.
 
 ## Requirements
 
-- Windows, KakaoTalk for Windows **running and logged in** (v26.x, SQLCipher 4
-  "v2" scheme).
-- Python 3.11+ with `cryptography` and `numpy`:
-  ```
-  pip install cryptography numpy
-  ```
-- `mcp` (the Python MCP SDK) for the server:
-  ```
-  pip install mcp
-  ```
-
-The per-room decryption keys live only in the running KakaoTalk process, so the
-app must be running and logged in. A room becomes readable once it has been
-**active this session** — a message arrived or you opened it — which loads its
-key into memory.
+- Windows, Python 3.11+ and the dependencies in `requirements.txt`.
+  The current server imports `mcp.server.fastmcp` (present in MCP SDK 1.30,
+  absent in 2.4). A successful `doctor` package check alone does not verify
+  this import.
+- For **live reads**, run KakaoTalk for Windows (v26.x) and log in with a
+  registered account. A room normally becomes readable after you open it or
+  receive a message in it this session. Saved logs can be read with the app
+  closed; new captures cannot.
 
 ## Get it
 
 Download the zip from [Releases](../../releases) and unzip it, or
 `git clone` this repository. Easiest: open the folder in Claude Code or Codex
-and say "install this following INSTALL_FOR_AI.md" — the assistant does the
+and ask it to follow `INSTALL_FOR_AI.md` — the assistant does the
 steps below and checks the result.
 
 ## Register with the three hosts
 
 ```
 python install.py add       # add/update in Claude, Codex, Antigravity
-python install.py status    # show where it is registered
+python install.py status    # registration by host, not server paths
 python install.py remove    # remove from all three
 python install.py sync-on   # optional: scheduled capture every 3 min
 python install.py sync-off
 ```
 
-`add` also installs the `kakaotalk` skill (`skill/kakaotalk/SKILL.md`) into
-each host's skills folder that exists. Install from a requirements file with
-`pip install -r requirements.txt`. Korean setup guide: `설치방법.md`.
-AI assistants installing or updating it should follow `INSTALL_FOR_AI.md`;
-`python install.py doctor` checks the whole install and prints a fix for
-each problem.
+Install dependencies first with `python -m pip install -r requirements.txt`.
+`add` updates existing host configs and installs the `kakaotalk` skill
+where the host's skills parent folder exists. These checks are independent.
+It also refreshes an existing scheduled task, preserving its disabled state.
+Use `python install.py doctor` to check paths, skill files and data access.
+Fully restart open AI apps, then check the MCP tools in a new session.
 
-Restart any open Claude / Codex / Antigravity session afterwards.
-
-Config locations touched (only the `kakaotalk` entry, each backed up first):
-`~/.claude.json`, `~/.codex/config.toml`, `~/.gemini/config/mcp_config.json`.
+Config locations (the installer backs up files before editing):
+`~/.claude.json`, `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`),
+`~/.gemini/config/mcp_config.json`. See [AI installation](INSTALL_FOR_AI.md)
+or [Korean setup guide](설치방법.md).
 
 ## Tools (read-only)
 
 | tool | what it does |
 |------|--------------|
-| `status()` | is KakaoTalk running, how many rooms are readable now |
-| `list_rooms()` | rooms readable right now (id, name, last active) |
-| `read_room(room, limit=30)` | recent messages (room = id or name substring) |
-| `search_room(room, keyword, sender, limit=50)` | search within a room |
-| `new_messages(since, room="")` | messages after a unix time, for polling |
-| `download_attachment(room, log_id, save_dir="")` | save an image/video/file under a readable name (saved copy first, else the live link) |
-| `register_account(label="")` | allow the logged-in account to be read and logged (own accounts only) |
-| `unregister_account()` | stop reading/logging the logged-in account |
-| `label_account(label)` | rename the logged-in account (default: its profile nickname) |
-| `track(room, auto=True)` / `untrack(room, account="")` | mark a room for continuous recording (opt-in) / remove a saved room |
-| `sync(rooms="")` | capture new messages of tracked rooms into the logs now |
-| `list_tracked()` | tracked rooms of every registered account, with counts |
-| `read_log(room, limit, account, keyword, sender, since, until)` | read/search a saved log (works with KakaoTalk closed) |
-| `export_log(room, save_dir="")` | a readable .txt of a saved room plus its saved attachments |
-| `settings(encrypt_logs, save_attachments, attachment_types, max_attachment_mb, room)` | how logs and attachments are kept |
-| `usage()` | disk used per account, room and attachment type |
-| `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional recovery file for the log key (key file, or password-protected) |
+| `status()` | running state, account, registration, scheduled capture and readable room count where available |
+| `list_rooms()` | readable rooms by recent activity (ID, name and time) |
+| `read_room(room, limit=30)` | latest messages (limit 1–300; room ID or partial name) |
+| `search_room(room, keyword="", sender="", limit=50)` | search the latest 2,000 messages (result limit 1–300) |
+| `new_messages(since, room="")` | up to 200 newest messages per readable room after a Unix timestamp, plus any failures |
+| `download_attachment(room, log_id, save_dir="", account="")` | write a readable file; account selects a saved copy only. Otherwise check the current login's latest 2,000 messages for a live link |
+| `register_account(label="")` | allow reading and logging after confirming the current login is yours |
+| `unregister_account()` | stop reading and logging that account; hide but retain its logs |
+| `label_account(label)` | set the current registered account's display name |
+| `track(room, auto=True)` / `untrack(room, account="")` | mark a room for ongoing or on-demand recording / delist it without erasing its log |
+| `sync(rooms="")` | capture all tracked rooms of the current login or specify IDs/names separated by commas or whitespace (use IDs for names containing spaces) |
+| `list_tracked()` | saved rooms by registered account, recording mode, counts and last message time |
+| `read_log(room, limit=50, account="", keyword="", sender="", since="", until="")` | latest saved matches (limit 1–1,000), oldest first; start inclusive, end exclusive |
+| `export_log(room, save_dir="", account="")` | export readable TXT and any saved attachments |
+| `settings(encrypt_logs="", save_attachments="", attachment_types="", max_attachment_mb=0, room="", account="")` | show or change global settings; for a room only attachment saving applies (on/off/default). Global types accept a list or comma/space-separated names |
+| `usage()` | disk use by account, room and attachment type/year |
+| `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional recovery file for the log key; restoration never replaces an existing key |
 
-Capture is on demand by default: `read_log` saves a room and captures its new
-messages when you read it. Continuous recording is opt-in: only rooms marked
-`auto` (via `track`) are captured by the scheduled task (`sync-on`) and the
-watcher, and the scheduled task itself is off until you run `sync-on`.
+For a one-time look without saving a log, use the live room, search or
+new-message tools. The first live memory scan takes about 30 seconds.
+For a saved copy, `read_log` checks tracked rooms across registered accounts.
+If no room matches, it adds an on-demand room under the current registered
+login **only when account is omitted**. With an explicit account it requires
+a match. It tries to refresh non-auto rooms only when that account is active.
+Check `last_captured` and any note before assuming a log is current.
 
-Captures never skip messages: after the first capture (which starts from a
-room's latest 1000 messages) everything since the last capture is taken,
-oldest first, page by page. Each account's log is one SQLite database (WAL,
-short write transactions), so the scheduled task, several servers and the
-watcher can write at once.
-
-The first call pays a ~30s memory scan; keys are then cached for the session
-and later calls are fast.
+Continuous recording needs a separate choice for the room (`track` with
+`auto=True`). This does not start the scheduled task. Enable that separately
+with `sync-on` only if wanted. Auto rooms do not refresh on `read_log`; use
+`sync` to request a capture now. The first capture starts with up to 1,000
+recent messages. Later captures page forward with overlap. Gaps are possible,
+for example if too many messages share one timestamp. Each account has a
+separate SQLite database with WAL and short write transactions.
 
 ## Watcher (automatic new-message feed)
 
@@ -101,9 +96,9 @@ and later calls are fast.
 python watcher.py --interval 3 --out watch.log
 ```
 
-Watches `chatLogs_*.edb-wal` for incoming messages (rooms need not be open) and
-prints each new message as one JSON line (NDJSON). Decryption happens inside
-the watcher; consumers only see plaintext.
+By default, the watcher follows auto rooms of the current registered account.
+It checks for changes and emits events and newly captured messages as
+plaintext JSON lines (NDJSON). Protect the output file like an export.
 
 ## How it works
 
@@ -121,25 +116,28 @@ the watcher; consumers only see plaintext.
 
 Only **registered** accounts are read. Log in with your own account and call
 `register_account()` once per account. If anyone logs in to KakaoTalk on this
-PC with an unregistered account, the tools refuse, and `sync_cli.py` and the
-watcher read and log nothing until a registered account is back.
+PC with an unregistered account, live chat reads and captures for that
+account are refused. Existing logs of other registered accounts remain available.
 
 Each registered account has its own folder and database, so logs never mix,
 even for a room both accounts are in. See [Storage](#storage).
 
-The server, watcher and `sync_cli.py` follow whichever account is logged in
+Live reads, the watcher and `sync_cli.py` follow the current login
 (the most recently active KakaoTalk user folder). An account shows as its
-profile nickname, or a name set with `label_account`; two accounts with the
-same nickname show as `name` and `name(2)`. `read_log`, `untrack` and
-`list_tracked` work across registered accounts; pass `account=` when a room
-is tracked under more than one.
+profile nickname when known, or a name set with `label_account`. A temporary
+identifier may appear on first registration. Duplicate names are numbered.
+`list_tracked` lists rooms across accounts. To disambiguate saved rooms, pass
+`account` (full or partial label) to `read_log`, `untrack`, `export_log`,
+`download_attachment` or room-specific `settings`.
 
 ## Storage
 
 Saved logs live in `%LOCALAPPDATA%\kakaotalk-pc-mcp` (override with the
-`KAKAOTALK_MCP_DATA` environment variable), outside the program folder, so
-sharing the program folder never shares chats. Older versions' `data` folder
-is moved there by `install.py add`, imported and checked message by message.
+`KAKAOTALK_MCP_DATA` environment variable), normally outside the program folder.
+When the target does not exist, `install.py add` migrates an old `data` folder.
+If the move needs a copy, a `data.moved-*` backup can remain in the project.
+Check for old data and watcher output before sharing the program folder.
+Imported rooms are checked; unreadable old lines are set aside in quarantine.
 
 ```
 settings.json                   settings (no chat data)
@@ -147,7 +145,7 @@ key.dpapi                       log key, protected by Windows for this user
 accounts.enc | accounts.json    registered accounts
 accounts/<random>/store.db      one SQLite database per account
 accounts/<random>/files/        encrypted attachments (random names)
-readable/<account>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachments/
+readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachments/
 ```
 
 - **Encrypted (default):** message text, room and account names, and
@@ -157,33 +155,42 @@ readable/<account>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachments/
   open the logs without the key. If you keep a copy of the data folder
   elsewhere, make a recovery file with `backup_key` (offered as a choice at
   first setup: none, a key file, or a password-protected file) and keep it
-  apart from that copy. Restoring requires one of the accounts registered
-  when it was made to be logged in to KakaoTalk — a guard against mix-ups,
-  not a protection; the file itself is what must be kept safe.
-- **Plain:** the database keeps readable rows, and each room also gets
-  monthly `.jsonl` files and its attachments under their original names.
-  Switching modes converts everything already saved, room by room; an
-  interrupted switch resumes on the next start.
-- **Attachments** (asked once at first use; recommended: images and files up
-  to 25 MB, videos off) are saved right after capture, because KakaoTalk's
-  links expire (images in about 3 days). Each download is checked against the
-  size and SHA-1 KakaoTalk declared for it, so two files with the same name
-  are always kept and told apart. Nothing is deleted automatically; `usage`
-  shows what takes space.
+  apart from that copy. Without a password, anyone with the key file can
+  open the logs. A password must have at least eight characters and goes
+  through the chat if supplied there. A recovery file with an account list
+  requires a matching login. Older KTRK1 files and KTRK2 files without
+  accounts do not check a login.
+- **Plain:** the database keeps readable rows and each room has monthly
+  `.jsonl` files and saved attachments with readable, timestamped names.
+  Mode changes convert existing account stores and resume on reopening.
+  Re-encryption attempts to remove managed readable folders, not independent
+  downloads, exports, watcher output or old backups.
+- **Attachments:** decide whether to keep copies when prompted. The setup
+  question appears at most once per server process while unanswered.
+  Recommended: images and files up to 25 MB each, videos off. Links expire
+  (photos in about three days). Automatic copies are checked against size
+  and SHA-1 when provided; conflicting filenames are made unique.
+- **Retention:** active logs and saved attachments do not expire. On opening
+  a store, migration backup folders (`legacy-*`) older than 14 days by
+  modification time are removed. This is not a cleanup of `data.moved-*`.
+  Use `usage` to check space.
 
 ## Privacy
 
-Read-only; it never sends messages, and nothing is uploaded anywhere.
-Live reads decrypt in memory; when a temporary SQLite file is needed it is
-written to the OS temp dir and deleted right after the query. Saved logs are
-kept until you delete them (unregistering an account keeps its logs); delete
-the data folder above to remove everything. `export_log` and plain mode write
-readable copies — protect them like the chats themselves.
+Read-only refers to KakaoTalk: no sending or marking messages read. The AI
+host receives plaintext results; check its data policy. Fetching attachments
+uses network requests. Live queries use temporary plaintext SQLite files
+that the server attempts to remove after use.
+
+Removing the integration or unregistering an account does not erase logs.
+If you want to erase them, stop capture and close the clients before
+removing the actual data folder. Separately check recovery files, backups,
+watcher output, downloaded files and `export_log` output (readable TXT and
+attachments even when the store is encrypted).
 
 ## Limitations
 
-- KakaoTalk must be running and logged in.
-- Only rooms active this session are readable (others have no key in memory).
+- Live reads require a running, logged-in client and a room active this session.
 - Attachment urls expire, so media that was not saved in time can no longer
   be downloaded.
 - Tested on KakaoTalk for Windows 26.10.x; a future client may change the
