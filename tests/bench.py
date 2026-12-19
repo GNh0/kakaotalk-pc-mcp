@@ -58,7 +58,7 @@ def main():
               lambda r: [v["room_id"] for v in r] == ["0", *map(str, range(5, 100))])
         bench("last_sent_at", lambda: store.last_sent_at("0"), lambda t: t == START + n)
         bench("usage", store.usage,
-              lambda u: u["saved_rooms"] == 100 and u["rooms"]["Moon"]["messages"] == n)
+              lambda u: u["saved_rooms"] == 100 and u["rooms"]["0"]["messages"] == n)
 
         store.set_room_attachments("files", True)
         media = [dict(m, attachment={"kind": "images", "urls": [URL, URL]}) for m in rows]

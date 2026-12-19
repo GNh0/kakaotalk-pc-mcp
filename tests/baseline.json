@@ -155,7 +155,7 @@
       },
       {
         "name": "settings",
-        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts all logs and files\n    (on, the default: only this Windows user can open them; off: a readable database, monthly\n    JSONL files and files under their own names). save_attachments turns attachment copies\n    on or off and can fetch older media now. With room (a saved room's ID or part of its name,\n    optional account) only save_attachments applies, to that room; 'default' follows the\n    general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
+        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts logs and saved files\n    (on by default; off: readable database, monthly JSONL and named files). Check files_kept\n    and attachments_unconverted. save_attachments can fetch older media now.\n    With room (saved ID or partial name, optional account), only save_attachments applies\n    to that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -225,7 +225,7 @@
       },
       {
         "name": "restore_key",
-        "description": "Restore the log key from a recovery file made by backup_key, after the data folder was\n    copied back (new Windows install or another PC). Pass password when the file has one. When\n    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list\n    need no login. Refuses when a key already exists.",
+        "description": "Restore the log key after copying back the data folder. Supply the file's password if set.\n    If it lists accounts, log in to one of them. Only a verified recovery file can replace\n    a key that cannot open the saved data.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1054,7 +1054,8 @@
       "result": {
         "data_folder": "<TEMP>/data",
         "accounts": {
-          "Nova": {
+          "orbit-a": {
+            "name": "Nova",
             "database_bytes": 49152,
             "encrypted_files_bytes": 47,
             "readable_bytes": 0,
@@ -1067,12 +1068,15 @@
               }
             },
             "attachments_skipped": 0,
+            "attachments_unconverted": 0,
             "rooms": {
-              "Moon Lab": {
+              "101": {
+                "name": "Moon Lab",
                 "messages": 4,
                 "attachment_bytes": 11
               },
-              "Moon Dock": {
+              "102": {
+                "name": "Moon Dock",
                 "messages": 1,
                 "attachment_bytes": 0
               }
@@ -1089,6 +1093,7 @@
       },
       "result": {
         "rooms_converted": 3,
+        "attachments_unconverted": 0,
         "settings": {
           "encrypt_logs": false,
           "save_attachments": true,
@@ -1120,6 +1125,7 @@
       },
       "result": {
         "rooms_converted": 3,
+        "attachments_unconverted": 0,
         "settings": {
           "encrypt_logs": true,
           "save_attachments": true,

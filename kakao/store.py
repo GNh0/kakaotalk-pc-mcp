@@ -13,6 +13,9 @@ import sqlite3
 import threading
 import time
 import zlib
+from pathlib import Path
+
+from cryptography.exceptions import InvalidTag
 
 from .vault import KeyMissing, Vault
 
@@ -227,11 +230,28 @@ class Accounts:
                 "open them." % self.vault.key_path)
         return self.vault.create()
 
+    def restore_key(self, master):
+        with _locked(self._lock):
+            checks = set()
+            for db in (Path(self.base) / "accounts").glob("*/store.db"):
+                with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro",
+                                                       uri=True)) as con:
+                    row = con.execute("SELECT v FROM meta WHERE k='check'").fetchone()
+                    if not row:
+                        raise KeyMissing("Cannot verify the key for %s." % db)
+                    checks.add(row[0])
+            registry = Path(self._sealed).read_bytes() if os.path.exists(self._sealed) else None
+            self.vault.restore(master, checks, registry)
+
     def _read_registry(self):
         if os.path.exists(self._sealed):
             self.key_ready()
             with open(self._sealed, "rb") as f:
-                return json.loads(self.vault.open(f.read(), b"accounts"))
+                try:
+                    return json.loads(self.vault.open(f.read(), b"accounts"))
+                except InvalidTag as e:
+                    raise KeyMissing("Cannot open the account list. Check the recovery file "
+                                     "and restore the right key (restore_key).") from e
         return _load_json(self._plain, {})
 
     def _write_registry(self, acc):
@@ -305,16 +325,17 @@ class Accounts:
     def _any_store(self, key):
         """Move legacy named folders to random names once."""
         self.key_ready()
-        acc = self._all()
-        d = acc.get(key, {}).get("dir")
         root = os.path.join(self.base, "accounts")
-        if not d:
-            d = os.urandom(8).hex()
-            old = os.path.join(root, key)
-            os.makedirs(root, exist_ok=True)
-            if os.path.isdir(old):
-                os.rename(old, os.path.join(root, d))
-            self._update(key, dir=d)
+        with _locked(self._lock):
+            acc = self._all()
+            entry = acc.setdefault(key, {})
+            d = entry.get("dir")
+            if not d:
+                d = entry["dir"] = os.urandom(8).hex()
+                old = os.path.join(root, key)
+                if os.path.isdir(old):
+                    os.rename(old, os.path.join(root, d))
+                self._write_registry(acc)
         folder = os.path.join(root, d)
         readable = self._readable_dir(self._label(key, acc), folder)
         return Store(folder, self.vault, self.settings, readable=readable)
@@ -541,12 +562,13 @@ class Store:
             written = self._write_batch(room_id, fetch(None, page, False))
         else:
             written = []
+            since = max(0, last - 2)
             while True:
-                since = max(0, self.last_sent_at(room_id) - 2)
                 batch = fetch(since, page, True)
                 written += self._write_batch(room_id, batch)
-                if len(batch) < page or max(0, self.last_sent_at(room_id) - 2) <= since:
+                if len(batch) < page:
                     break
+                since = batch[-1]["sent_at"], batch[-1]["log_id"]
         if written:
             self.mirror(room_id)
         return written
@@ -656,6 +678,7 @@ class Store:
             policy = self._policy(info)
             if policy is None:
                 return counts
+            types, max_bytes = policy
             done = {(k, n): (s, t) for k, n, s, t in con.execute(
                 "SELECT mkey, n, state, tries FROM attachments WHERE room=?", (rid,))}
             todo, pending = [], set()
@@ -669,14 +692,25 @@ class Store:
                 att = m.get("attachment") or {}
                 for n, url in enumerate(_urls(att)):
                     st = done.get((mkey, n))
-                    if st and (st[0] in ("saved", "gone", "skipped") or st[1] >= 3):
+                    if st and (st[0] in ("saved", "gone") or st[1] >= 3):
                         continue
+                    if st and st[0] == "skipped":
+                        _, size = _expected(att, n)
+                        if _kind(att) not in types or int(size or 0) > max_bytes:
+                            continue
+                        # Streaming downloads can exceed the cap even without a declared size.
+                        row = con.execute("SELECT fmt, info FROM attachments WHERE room=? "
+                                          "AND mkey=? AND n=?", (rid, mkey, n)).fetchone()
+                        meta = self._unpack(row[1], row[0], self._aad("att", rid, mkey, n))
+                        reason = meta.get("reason", "")
+                        cap = re.search(r"larger than (\d+) MB", reason)
+                        if reason != "type off" and (not cap or int(cap[1]) >= max_bytes >> 20):
+                            continue
                     todo.append((mkey, n, url, att, m))
                     if limit:
                         pending.add(mkey)
                 if limit and len(pending) >= int(limit):
                     break
-        types, max_bytes = policy
         for mkey, n, url, att, m in todo:
             kind = _kind(att)
             sha, size = _expected(att, n)
@@ -779,25 +813,49 @@ class Store:
             src = self._att_path(file_fmt, rel, room_id, info["name"])
             nice = _nice_name(meta, n)
             dest = _unique(os.path.join(dest_dir, nice))
-            tmp = dest + ".part"
+            tmp = dest + "." + os.urandom(6).hex() + ".part"
             h = hashlib.sha1()
-            with open(tmp, "wb") as fo:
-                class _Tee:
-                    def write(self, b):
-                        h.update(b)
-                        fo.write(b)
-                if file_fmt == ENC:
-                    self.vault.open_file(src, _Tee(), self._aad("file", rid, meta.get("log_id"), n))
-                else:
-                    with open(src, "rb") as fi:
-                        for chunk in iter(lambda: fi.read(1 << 20), b""):
-                            _Tee().write(chunk)
-            if meta.get("sha1") and h.hexdigest().lower() != str(meta["sha1"]).lower():
-                os.remove(tmp)
-                raise RuntimeError("Saved copy of %s is damaged (checksum mismatch)." % nice)
-            os.replace(tmp, dest)
+            try:
+                with open(tmp, "wb") as fo:
+                    class _Tee:
+                        def write(self, b):
+                            h.update(b)
+                            fo.write(b)
+                    if file_fmt == ENC:
+                        self.vault.open_file(src, _Tee(), self._aad("file", rid, meta.get("log_id"), n))
+                    else:
+                        with open(src, "rb") as fi:
+                            for chunk in iter(lambda: fi.read(1 << 20), b""):
+                                _Tee().write(chunk)
+                if meta.get("sha1") and h.hexdigest().lower() != str(meta["sha1"]).lower():
+                    raise RuntimeError("Saved copy of %s is damaged (checksum mismatch)." % nice)
+                os.replace(tmp, dest)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(tmp)
+                raise
             out.append(dest)
         return out
+
+    @staticmethod
+    def _is_mirror(con, rid, path, first_only=False):
+        """Check the first record before appending, every record before deleting."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                found = False
+                for line in f:
+                    m = json.loads(line)
+                    month = time.strftime("%Y-%m", time.localtime(int(m["sent_at"])))
+                    if os.path.basename(path) != month + ".jsonl" or not con.execute(
+                            "SELECT 1 FROM messages WHERE room=? AND mkey=? AND fmt=0 AND body=?",
+                            (rid, str(m["log_id"]), line.rstrip("\n").encode())).fetchone():
+                        return False
+                    found = True
+                    if first_only:
+                        break
+                return found
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return False
 
     def mirror(self, room_id):
         """Mirror failures must not abort capture; retry from the watermark."""
@@ -820,13 +878,20 @@ class Store:
                     month = time.strftime("%Y-%m", time.localtime(int(sent)))
                     by_month.setdefault(month, []).append(bytes(body).decode("utf-8"))
                 for month, lines in by_month.items():
-                    with open(os.path.join(folder, month + ".jsonl"), "a",
-                              encoding="utf-8") as f:
+                    path = os.path.join(folder, month + ".jsonl")
+                    if os.path.exists(path) and not self._is_mirror(con, rid, path, first_only=True):
+                        continue  # not our mirror
+                    with open(path, "a", encoding="utf-8") as f:
                         f.write("\n".join(lines) + "\n")
                 self._put_room(con, room_id, mirrored=max(r[0] for r in rows))
                 return len(rows)
         except Exception:
             return 0
+
+    @staticmethod
+    def _pending_files(con, target):
+        return con.execute("SELECT COUNT(*) FROM attachments WHERE state='saved' "
+                           "AND file_fmt IS NOT ?", (target,)).fetchone()[0]
 
     def converge(self):
         """Resume one transaction per room, then one file at a time."""
@@ -834,27 +899,47 @@ class Store:
         changed = 0
         with self._db() as con:
             ids = [r[0] for r in con.execute("SELECT id FROM rooms WHERE fmt!=?", (target,))]
-            pending_files = con.execute(
-                "SELECT COUNT(*) FROM attachments WHERE state='saved' AND file_fmt!=?",
-                (target,)).fetchone()[0]
+            pending_files = self._pending_files(con, target)
+            if target == ENC:
+                quarantine = con.execute("SELECT id, raw FROM quarantine").fetchall()
         for rid in ids:
             self._convert_room(rid, target)
             changed += 1
-        if pending_files:
-            self._convert_files(target)
-        if target == ENC and os.path.isdir(self.readable):
-            with self._db() as con:
-                left = con.execute("SELECT COUNT(*) FROM attachments WHERE state='saved' "
-                                   "AND file_fmt=0").fetchone()[0]
-            if not left:
-                shutil.rmtree(self.readable, ignore_errors=True)
+        self.files_kept = []
+        if target == ENC:
+            if pending_files:
+                self._convert_files(target)
+            for qid, raw in quarantine:
                 try:
-                    os.rmdir(os.path.dirname(self.readable))    # 'readable' if empty
-                except OSError:
-                    pass
+                    self.vault.open(raw, b"quarantine")
+                except (InvalidTag, ValueError):
+                    with self._db(write=True) as con:
+                        con.execute("UPDATE quarantine SET raw=? WHERE id=? AND raw=?",
+                                    (self.vault.seal(raw, b"quarantine"), qid, raw))
+        if os.path.isdir(self.readable) and (target == ENC or changed):
+            if target == ENC:
+                rooms = self._rooms()
+                for d in os.listdir(self.readable):
+                    if "_" in d and d.rpartition("_")[2] in rooms:
+                        folder = os.path.join(self.readable, d)
+                        with contextlib.suppress(OSError):
+                            os.rmdir(os.path.join(folder, "attachments"))
+                        with contextlib.suppress(OSError):
+                            os.rmdir(folder)
+                with contextlib.suppress(OSError):
+                    os.rmdir(self.readable)
+                    os.rmdir(os.path.dirname(self.readable))
+            self.files_kept = [os.path.join(root, f) for root, _, files in os.walk(self.readable)
+                               for f in files]
         if target == PLAIN and (changed or pending_files):
+            if pending_files:
+                self._convert_files(target)
             for room_id in self._rooms():
                 self.mirror(room_id)
+        self.unconverted = 0
+        if pending_files:
+            with self._db() as con:
+                self.unconverted = self._pending_files(con, target)
         return changed
 
     def _convert_room(self, rid, target):
@@ -866,13 +951,15 @@ class Store:
             room_id = info["room_id"]
             if target == PLAIN:
                 info["mirrored"] = 0
-                folder = os.path.join(self.readable)
-                if os.path.isdir(folder):
-                    for d in os.listdir(folder):
-                        if d.endswith("_%s" % room_id):
-                            for fn in os.listdir(os.path.join(folder, d)):
-                                if fn.endswith(".jsonl"):
-                                    os.remove(os.path.join(folder, d, fn))
+            elif info.get("mirrored") and os.path.isdir(self.readable):
+                folder = self._room_dir(room_id, info["name"])
+                for fn in os.listdir(folder):
+                    if not re.fullmatch(r"\d{4}-\d{2}\.jsonl", fn):
+                        continue
+                    path = os.path.join(folder, fn)
+                    if self._is_mirror(con, rid, path):
+                        with contextlib.suppress(OSError):  # reported in files_kept
+                            os.remove(path)
             con.execute("UPDATE rooms SET rkey=?, fmt=?, info=? WHERE id=?",
                         (self._rkey(room_id, target), target,
                          self._pack(info, target, self._aad("room", rid)), rid))
@@ -882,6 +969,8 @@ class Store:
                 try:
                     m = self._unpack(body, fmt, self._aad("msg", rid, mkey))
                 except Exception:
+                    if target == ENC:
+                        body = self.vault.seal(body, b"quarantine")
                     con.execute("INSERT INTO quarantine(source, raw, at) VALUES(?,?,?)",
                                 ("message %s/%s" % (rid, mkey), body, int(time.time())))
                     con.execute("DELETE FROM messages WHERE rowid=?", (rowid,))
@@ -909,22 +998,23 @@ class Store:
             with self._db() as con:
                 r = con.execute("SELECT fmt, info FROM rooms WHERE id=?", (rid,)).fetchone()
             info = self._unpack(r[1], r[0], self._aad("room", rid))
-            meta = self._unpack(blob, ifmt, self._aad("att", rid, mkey, n))
             room_id = info["room_id"]
-            src = self._att_path(file_fmt, rel, room_id, info["name"])
-            if not os.path.exists(src):
-                continue
             tmp = os.path.join(self.tmp, "%s.conv" % os.urandom(8).hex())
             try:
+                meta = self._unpack(blob, ifmt, self._aad("att", rid, mkey, n))
+                src = self._att_path(file_fmt, rel, room_id, info["name"])
                 if target == ENC:
                     shutil.copyfile(src, tmp)
+                    with open(tmp, "rb") as f:
+                        if hashlib.file_digest(f, "sha1").hexdigest() != meta.get("sha1"):
+                            continue  # the user replaced the saved file
                 else:
                     with open(tmp, "wb") as fo:
                         self.vault.open_file(src, fo, self._aad("file", rid, meta.get("log_id"), n))
                 if self._record_move(rid, mkey, n, room_id, meta, tmp, target):
                     os.remove(src)
-            except OSError:
-                continue          # another process got there first; resumes next time
+            except (OSError, ValueError, InvalidTag, zlib.error):
+                continue          # still pending; retry on reopening
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
@@ -956,9 +1046,14 @@ class Store:
                 kinds.setdefault(kind or "?", {})[str(year)] = {"count": cnt, "bytes": b or 0}
             skipped = con.execute("SELECT COUNT(*) FROM attachments WHERE state='skipped'"
                                   ).fetchone()[0]
-            names = {}
+            pending = self._pending_files(con, self._target())
+            rooms = {}
+            count = 0
             for rid, fmt, blob in con.execute("SELECT id, fmt, info FROM rooms"):
-                names[rid] = self._unpack(blob, fmt, self._aad("room", rid))["name"]
+                count += 1
+                if rid in by_room:
+                    info = self._unpack(blob, fmt, self._aad("room", rid))
+                    rooms[info["room_id"]] = dict(name=info["name"], **by_room[rid])
 
         def size_of(path):
             total = 0
@@ -977,8 +1072,9 @@ class Store:
                 "readable_bytes": size_of(self.readable),
                 "attachments_by_kind_year": kinds,
                 "attachments_skipped": skipped,
-                "rooms": {names.get(k, str(k)): v for k, v in by_room.items()},
-                "saved_rooms": len(names)}
+                "attachments_unconverted": pending,
+                "rooms": rooms,
+                "saved_rooms": count}
 
     def compact(self, pages=2000):
         con = self._connect()
@@ -1028,8 +1124,11 @@ class Store:
                 imported += len(self._write_batch(room_id, msgs[i:i + 2000]))
             with self._db(write=True) as con:
                 for ln in bad:
+                    raw = ln.encode("utf-8")
+                    if self._target() == ENC:
+                        raw = self.vault.seal(raw, b"quarantine")
                     con.execute("INSERT INTO quarantine(source, raw, at) VALUES(?,?,?)",
-                                ("legacy %s" % fn, ln.encode("utf-8"), int(time.time())))
+                                ("legacy %s" % fn, raw, int(time.time())))
                 room = self._room(con, room_id)
                 want = {str(m.get("log_id")) for m in msgs}
                 have = {k for (k,) in con.execute("SELECT mkey FROM messages WHERE room=?",

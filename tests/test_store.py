@@ -2,13 +2,14 @@ import base64
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from offline import FILE, START, URL, user
+from offline import FILE, KEYS, START, URL, chat_image, dpapi, edb, user
 
 
 def msg(i, ts=None):
@@ -17,7 +18,10 @@ def msg(i, ts=None):
 
 def source(rows):
     def fetch(since, limit, oldest_first):
-        pool = [m for m in rows if since is None or m["sent_at"] > since]
+        if isinstance(since, tuple):
+            pool = [m for m in rows if (m["sent_at"], m["log_id"]) > since]
+        else:
+            pool = [m for m in rows if since is None or m["sent_at"] > since]
         return pool[:limit] if oldest_first else pool[-limit:]
     return fetch
 
@@ -35,14 +39,13 @@ def test_capture_pages_overlap_and_dedupe(store):
     assert store.read_log("101", since=START + 9, until=START + 11) == rows[9:11]
 
 
-@pytest.mark.xfail(strict=True, reason="A full page at one timestamp stalls the two-second overlap cursor")
 def test_capture_dense_second_cannot_block_newer_rows(store):
     rows = [msg(1)]
     store.capture("101", source(rows))
     rows.extend(msg(i, START + 2) for i in range(2, 1005))
     rows.append(msg(1005))
-    for _ in range(2):
-        store.capture("101", source(rows))
+    assert store.capture("101", source(rows)) == rows[1:]
+    assert not store.capture("101", source(rows))
     assert store.log_count("101") == len(rows)
 
 
@@ -97,7 +100,8 @@ def test_import_legacy_and_quarantine(env, store):
     assert store.last_sent_at("101") == START + 20
     assert store.read_log("101") == [msg(1), msg(2)]
     with store._db() as db:
-        assert db.execute("SELECT raw FROM quarantine").fetchall() == [(b"broken",)]
+        raw, = db.execute("SELECT raw FROM quarantine").fetchone()
+        assert store.vault.open(raw, b"quarantine") == b"broken"
     archive, = Path(store.base).glob("legacy-*/101.jsonl.enc")
     assert store.vault.open(archive.read_bytes(), b"legacy") == original
 
@@ -160,3 +164,192 @@ def test_unregister_preserves_log_and_missing_key_is_not_recreated(env, store):
     with pytest.raises(env.vault.KeyMissing, match="saved chats exist"):
         env.store.Accounts(str(env.data)).key_ready()
     assert not key.exists()
+
+
+def test_dense_engine_pages(env, store):
+    user(env)
+    fetch = env.engine.KakaoSession().fetcher("101")
+    store.capture("101", fetch)
+    assert [m["log_id"] for m in store.capture("102", fetch, page=2)] == [3, 4]
+    store.capture("103", source([msg(0, START)]))
+    assert [m["log_id"] for m in store.capture("103", fetch, page=1)] == [1, 2, 3, 4]
+
+
+def test_folder_race(env):
+    env.acc.set_registered("orbit-a")
+    lock = env.store._locked
+    other = env.store.Accounts(str(env.data))
+    paths = []
+
+    @contextmanager
+    def interleave(path):
+        # Let another opener win just before the first gets the registry lock.
+        env.mp.setattr(env.store, "_locked", lock)
+        paths.append(other.store("orbit-a").base)
+        with lock(path):
+            yield
+
+    env.mp.setattr(env.store, "_locked", interleave)
+    assert env.acc.store("orbit-a").base == paths[0] == other.store("orbit-a").base
+
+
+def test_quarantine_conversion(env, store):
+    env.acc.set_encryption(False)
+    logs = env.root / "old/logs"
+    logs.mkdir(parents=True)
+    (logs / "101.jsonl").write_bytes(b"old broken line")
+    store.import_legacy(logs.parent)
+    pack = store._pack
+    env.mp.setattr(store, "_pack", lambda obj, fmt, aad:
+                   b"damaged" if aad.startswith(b"msg|") else pack(obj, fmt, aad))
+    store.capture("101", source([msg(1)]))
+    env.acc.set_encryption(True)
+    store.converge()
+    with store._db() as db:
+        blobs = db.execute("SELECT raw FROM quarantine ORDER BY id")
+        assert [store.vault.open(raw, b"quarantine") for raw, in blobs] == [
+            b"old broken line", b"damaged"]
+
+
+def test_no_decrypted_temp(env):
+    db = env.root / "moon.edb"
+    raw = bytearray(chat_image([]))
+    raw[18:20] = b"\x02\x02"  # WAL database
+    edb(db, "101", raw)
+    with env.engine.open_decrypted(str(db), KEYS["101"]) as con:
+        assert not list(env.root.glob("kktmp_*"))
+        assert con.execute("SELECT * FROM chatLogs").fetchall() == []
+
+
+def saved_file(env, store):
+    m = dict(msg(1), attachment={"kind": "file", "url": URL, "name": "luna.txt"})
+    store.set_room_attachments("101", True)
+    store.capture("101", source([m]))
+    assert store.fetch_attachments("101", env.engine.fetch_to_file)["saved"] == 1
+    return m
+
+
+def test_export_cleanup(env, store):
+    m = saved_file(env, store)
+    dest = env.root / "export"
+
+    def fail(src, out, aad):
+        out.write(b"partial")
+        raise OSError("interrupted")
+
+    env.mp.setattr(store.vault, "open_file", fail)
+    with pytest.raises(OSError, match="interrupted"):
+        store.export_attachment("101", m, dest)
+    assert not list(dest.iterdir())
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_user_files(env, store, on):
+    store.capture("101", source([msg(1)]))
+    if on:
+        env.acc.set_encryption(False)
+    folder = Path(store._room_dir("101", "101"))
+    extra = [folder / "notes.jsonl", folder / "2023-03.jsonl", folder / "moon.txt"]
+    for path in extra:
+        path.write_bytes(FILE)
+    result = env.server.settings(encrypt_logs=str(on))
+    assert all(path.read_bytes() == FILE for path in extra)
+    assert all(any(f.endswith(p.name) for f in result["files_kept"]) for p in extra)
+    assert (folder / "2024-04.jsonl").exists() != on
+
+
+def test_same_month_user_file(env, store):
+    store.capture("101", source([msg(1)]))
+    path = Path(store._room_dir("101", "101")) / "2024-04.jsonl"
+    path.write_bytes(FILE)
+    env.acc.set_encryption(False)
+    store.capture("101", source([msg(2)]))
+    env.acc.set_encryption(True)
+    assert path.read_bytes() == FILE
+
+
+def test_replaced_attachment(env, store):
+    saved_file(env, store)
+    env.acc.set_encryption(False)
+    path, = Path(store.readable).rglob("*luna.txt")
+    path.write_bytes(b"private")
+    result = env.server.settings(encrypt_logs="on")
+    assert path.read_bytes() == b"private"
+    assert result["attachments_unconverted"] == 1
+    assert str(path) in result["files_kept"]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_conversion_pending(env, store, missing):
+    saved_file(env, store)
+    path, = (p for p in Path(store.files).rglob("*") if p.is_file())
+    if missing:
+        path.rename(env.root / "missing")
+    else:
+        path.write_bytes(b"damaged")
+    result = env.server.settings(encrypt_logs="off")
+    assert result["attachments_unconverted"] == store.usage()["attachments_unconverted"] == 1
+
+
+@pytest.mark.parametrize("encrypted", [True, False])
+def test_recover_wrong_key(env, store, encrypted):
+    store.capture("101", source([msg(1)]))
+    if not encrypted:
+        env.acc.set_encryption(False)
+    path = env.root / "luna.ktrk"
+    path.write_bytes(store.vault.export_recovery())
+    wrong = env.vault.Vault(str(env.root / "other")).create()
+    bad = env.root / "bad.ktrk"
+    bad.write_bytes(wrong.export_recovery())
+    key = Path(store.vault.key_path)
+    invalid = dpapi(os.urandom(32), True)
+    key.write_bytes(invalid)
+    s = env.server
+    s._ACC = env.store.Accounts(str(env.data))
+    with pytest.raises((ValueError, FileExistsError, env.vault.KeyMissing)):
+        s.restore_key(str(bad))
+    assert key.read_bytes() == invalid
+    assert s.restore_key(str(path))["restored"]
+    assert s._ACC.store("orbit-a").read_log("101") == [msg(1)]
+    with pytest.raises(FileExistsError):
+        s.restore_key(str(bad))
+
+
+def test_duplicate_names(env, store):
+    for key, label in [("orbit-a", "Luna"), ("orbit-b", "Luna"), ("orbit-c", "Luna(2)")]:
+        env.acc.set_registered(key)
+        env.acc.set_label(key, label)
+        st = env.acc.store(key)
+        for room in ("101", "102"):
+            st.track(room, "Moon")
+            st.capture(room, source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
+    accounts = env.server.usage()["accounts"]
+    assert len(accounts) == 3
+    assert accounts["orbit-a"]["name"] == "Luna"
+    rooms = accounts["orbit-a"]["rooms"]
+    assert rooms["101"]["name"] == rooms["102"]["name"] == "Moon"
+    saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
+    assert len(saved) == 6
+
+
+def test_wider_policy(env, store):
+    env.acc.set_settings(save_attachments=True, max_attachment_mb=1)
+    rows = [dict(msg(1), attachment={"kind": "video", "url": URL + "/video"}),
+            dict(msg(2), attachment={"kind": "file", "url": URL, "size": 2 << 20}),
+            dict(msg(3), attachment={"kind": "image", "url": URL})]
+    store.capture("101", source(rows))
+
+    def get(url, path, limit):
+        if url.endswith("/video"):
+            return env.engine.fetch_to_file(URL, path, limit)
+        if limit < 2 << 20:
+            raise ValueError("attachment larger than 1 MB")
+        Path(path).write_bytes(bytes(2 << 20))
+        return 2 << 20, "test"
+
+    assert store.fetch_attachments("101", get)["skipped"] == 3
+    assert not any(store.fetch_attachments("101", get).values())
+    env.acc.set_settings(attachment_types=["image", "file", "video"])
+    assert store.fetch_attachments("101", get, limit=1)["saved"] == 1
+    env.acc.set_settings(max_attachment_mb=2)
+    assert store.fetch_attachments("101", get)["saved"] == 2
