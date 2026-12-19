@@ -75,7 +75,7 @@ or [Korean setup guide](설치방법.md).
 | `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional log key recovery; only a verified match can replace a nonworking key |
 
 For a one-time look without saving a log, use the live room, search or
-new-message tools. The first live memory scan takes about 10 to 30 seconds.
+new-message tools. The first live memory scan takes about 10 to 60 seconds, depending on the PC.
 Later calls reuse it and return in under a second; one new scan runs when a room
 whose key was missing becomes active (at most every 30 seconds) or is read directly.
 For a saved copy, `read_log` checks tracked rooms across registered accounts.

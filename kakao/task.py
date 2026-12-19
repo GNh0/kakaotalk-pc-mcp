@@ -21,17 +21,29 @@ def task_state() -> bool | None:
         return None
     if r.returncode != 0:
         return None
-    raw = r.stdout
-    encoding = "utf-8-sig"
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        encoding = "utf-16"
-    elif b"\0" in raw[:2]:
-        encoding = "utf-16be" if raw[0] == 0 else "utf-16le"
-    try:
-        task = ET.fromstring(raw.decode(encoding))
-    except (UnicodeError, ET.ParseError):
+    task = _parse(r.stdout)
+    if task is None:
         return None
     if task.tag.split("}")[-1] != "Task":
         return None
     enabled = task.findtext("{*}Settings/{*}Enabled", "true")
     return {"true": True, "1": True, "false": False, "0": False}.get(enabled.strip().lower())
+
+
+def _parse(raw):
+    """Piped schtasks output is UTF-16 or, on Korean Windows, often the OEM
+    code page (cp949). Only the Enabled flag matters, so undecodable bytes in
+    paths or names are replaced rather than failing the whole read."""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        tries = ["utf-16"]
+    elif b"\0" in raw[:2]:
+        tries = ["utf-16be" if raw[0] == 0 else "utf-16le"]
+    else:
+        tries = ["utf-8-sig", "oem", "mbcs"]
+    for i, enc in enumerate(tries + [tries[0]]):
+        try:
+            text = raw.decode(enc, "replace" if i == len(tries) else "strict")
+            return ET.fromstring(text)
+        except (UnicodeError, LookupError, ET.ParseError):
+            continue
+    return None

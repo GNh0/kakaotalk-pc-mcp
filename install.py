@@ -383,7 +383,7 @@ def _doctor():
         True: "on", False: "off (optional, only if the user asks: python install.py sync-on)",
         None: "unknown (task absent or query failed)"}[task_state()]))
     print("INFO a room is readable after a message arrives in it or it is opened "
-          "once since KakaoTalk started; the first read takes ~30-60 s.")
+          "once since KakaoTalk started; the first read takes about 10-60 s.")
     print("%d problem(s)." % bad)
     return 1 if bad else 0
 

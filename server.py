@@ -126,7 +126,8 @@ def _filter(keyword, sender):
 @mcp.tool()
 def status() -> dict:
     """Check app, account, registration, scheduled capture and readable room count.
-    setup_pending means the user hasn't answered yet."""
+    setup_pending means the user hasn't answered yet; for a registered account status
+    then always carries setup_question (other tools carry it once per server start)."""
     current = _ACC.settings()
     pending = {"setup_pending": True} if current.get("save_attachments") is None else {}
     pid = engine.find_kakao_pid()
@@ -149,7 +150,12 @@ def status() -> dict:
         return out
     out["settings"] = current
     out["data_folder"] = _ACC.base
-    return _with_setup(out)
+    if pending:
+        global _setup_sent
+        with _lock:
+            out["setup_question"] = _SETUP_Q
+            _setup_sent = True
+    return out
 
 
 @mcp.tool()

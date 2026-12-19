@@ -11,7 +11,7 @@
     "tools": [
       {
         "name": "status",
-        "description": "Check app, account, registration, scheduled capture and readable room count.\n    setup_pending means the user hasn't answered yet.",
+        "description": "Check app, account, registration, scheduled capture and readable room count.\n    setup_pending means the user hasn't answered yet; for a registered account status\n    then always carries setup_question (other tools carry it once per server start).",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -464,7 +464,8 @@
           ],
           "max_attachment_mb": 25
         },
-        "data_folder": "<TEMP>/data"
+        "data_folder": "<TEMP>/data",
+        "setup_question": "First-time settings are not chosen. Ask the user once, in one question: 1) Save attachments with the logs? KakaoTalk's links expire (images in about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each and videos off (videos take the most space). Apply with settings(save_attachments='on' or 'off', plus attachment_types or max_attachment_mb for other limits). 2) A recovery file for the log key? None (default; enough unless they keep a copy of the data folder elsewhere), a key file (whoever holds it can open the logs; keep it apart from any copy of them) or a password-protected file (safest; the password passes through this chat). Make one with backup_key only if they pick it."
       }
     },
     "rooms": {

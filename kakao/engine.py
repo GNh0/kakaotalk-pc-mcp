@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import functools
 import ctypes
 import ctypes.wintypes as wintypes
 import glob
@@ -9,6 +10,7 @@ import json
 import os
 import struct
 import sqlite3
+import threading
 import time
 
 import numpy as np
@@ -256,6 +258,15 @@ def to_text(v):
     return "" if v is None else str(v)
 
 
+def _locked(method):
+    """MCP 2.x runs tools in worker threads: one scan and one cache fill at a time."""
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
 def current_session(pid, previous):
     user_dir = find_user_dir()
     if previous and previous.pid == pid and previous.user_dir == user_dir:
@@ -284,7 +295,9 @@ class KakaoSession:
         self._rooms = None       # chatId -> {title, type, members, ...}
         self._own_id = None      # this account's own userId (derived)
         self._own_name = None    # this account's profile nickname
+        self._lock = threading.RLock()
 
+    @_locked
     def scanner(self, refresh=False):
         if self._scanner is None or refresh:
             self._scan_at = time.time()
@@ -318,6 +331,7 @@ class KakaoSession:
                 targets[name] = path
         return targets
 
+    @_locked
     def resolve_keys(self, names, refresh=False):
         """A snapshot never changes, so each name is checked against it once.
         A pass costs the same for one file or all of them, so every unchecked
@@ -336,6 +350,7 @@ class KakaoSession:
             self.resolve_keys({name: path}, refresh=refresh)
         return self._keys.get(name)
 
+    @_locked
     def names(self):
         if self._names is not None:
             return self._names
@@ -355,6 +370,7 @@ class KakaoSession:
                 pass
         return self._names
 
+    @_locked
     def rooms(self):
         if self._rooms is not None:
             return self._rooms
@@ -383,6 +399,7 @@ class KakaoSession:
             pass
         return self._rooms
 
+    @_locked
     def own_user_id(self):
         """The account is absent from friends. Infer it from 1:1 partners, then frequency."""
         if self._own_id is not None:
@@ -409,6 +426,7 @@ class KakaoSession:
             self._own_id = allmem.most_common(1)[0][0]
         return self._own_id
 
+    @_locked
     def own_name(self):
         """Use Profile: our own talkUser nickname is empty."""
         if self._own_name:
@@ -454,6 +472,7 @@ class KakaoSession:
             out[rid] = f
         return out
 
+    @_locked
     def readable_rooms(self, refresh=False):
         """Refresh after activity in previously unreadable rooms."""
         files = self.list_chatlog_files()

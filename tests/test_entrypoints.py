@@ -70,6 +70,19 @@ def test_task_korean_without_bom(env):
     assert task.scheduled_capture_on()
 
 
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_task_korean_oem_codepage(env, enabled):
+    """Piped schtasks output on Korean Windows is cp949 with a UTF-16 declaration."""
+    from kakao import task
+
+    xml = ('<?xml version="1.0" encoding="UTF-16"?>\n<Task><RegistrationInfo>'
+           '<Author>PC\\별빛</Author></RegistrationInfo><Actions><Exec>'
+           '<Command>C:\\Users\\별빛\\python.exe</Command></Exec></Actions>'
+           '<Settings><Enabled>%s</Enabled></Settings></Task>' % enabled)
+    env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode("cp949"))
+    assert task.task_state() is (enabled == "true")
+
+
 @pytest.mark.parametrize("failure", ["query", "disable", "verify"])
 def test_task_refresh_failure(env, failure):
     disabled = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"

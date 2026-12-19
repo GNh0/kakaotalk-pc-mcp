@@ -48,9 +48,12 @@ def test_setup_once_while_pending(env):
     assert unregistered["setup_pending"] and "setup_question" not in unregistered
     first = s.register_account()
     assert first["setup_question"] == s._SETUP_Q
-    for result in (s.status(), s.track("101"), s.sync(), s.read_log("101")):
+    for result in (s.track("101"), s.sync(), s.read_log("101")):
         assert "setup_question" not in result
-    assert s.status()["setup_pending"] is True
+    # A new conversation on the same server learns the question from status.
+    again = s.status()
+    assert again["setup_pending"] is True and again["setup_question"] == s._SETUP_Q
+    assert "setup_question" not in s.read_log("101")
     s.settings(room="101", save_attachments="on")
     assert s.status()["setup_pending"] is True
     s.settings(save_attachments="off")
@@ -203,6 +206,33 @@ def test_key_search_on_real_pages(env):
     files["missing"] = str(env.root / "missing.edb")
     assert scanner.find_keys(files) == {"101": KEYS["101"], "102": KEYS["102"]}
     assert scanner.find_key(files["102"]) == KEYS["102"]
+
+
+def test_parallel_first_calls_scan_once(env):
+    """MCP 2.x runs tools in threads; simultaneous first calls must share one scan."""
+    import threading
+    import time
+    user(env)
+    session = env.engine.KakaoSession()
+    scanner = env.engine.KeyScanner
+    found = scanner.find_keys
+
+    def slow(self, targets):
+        time.sleep(0.2)
+        return found(self, targets)
+
+    env.mp.setattr(scanner, "find_keys", slow)
+    results = []
+    calls = [lambda: results.append(len(session.readable_rooms())),
+             lambda: results.append(len(session.names())),
+             lambda: results.append(len(session.messages("101", 2)))] * 2
+    threads = [threading.Thread(target=c) for c in calls]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(env.scans) == 1 and len(env.lookups) == 1
+    assert sorted(results) == [2, 2, 2, 2, 2, 2]
 
 
 def test_unreadable_room_checked_once_per_snapshot(env):
