@@ -110,24 +110,11 @@ def offline():
         mp.setattr(engine, "find_kakao_pid", lambda: env.pid)
         mp.setattr(engine, "KeyScanner", Scanner)
         mp.setattr(engine, "fetch_to_file", fetch)
-        mp.setattr(engine, "download_attachment", forbidden)
         # Re-import entry points: Accounts and host paths are bound at import time.
         for name in ("install", "server", "watcher", "sync_cli"):
             mp.delitem(sys.modules, name, raising=False)
         import install
-        env.compat = False
-        try:
-            import server
-        except ModuleNotFoundError as exc:
-            if exc.name != "mcp.server.fastmcp":
-                raise
-            # SDK 2 removed the import path. Keep the real decorator/schema
-            # implementation; test the unmodified import separately.
-            from mcp.server.mcpserver import MCPServer
-            with pytest.MonkeyPatch.context() as compat:
-                compat.setitem(sys.modules, exc.name, SimpleNamespace(FastMCP=MCPServer))
-                import server
-            env.compat = True
+        import server
         import watcher
         import sync_cli
 

@@ -1,5 +1,4 @@
 """State of the optional Windows scheduled task that records auto rooms."""
-from __future__ import annotations
 
 import re
 import subprocess
@@ -8,7 +7,6 @@ TASK = "KakaoTalkSync"
 
 
 def scheduled_capture_on() -> bool:
-    """True only if the task exists and is enabled (a disabled task is off)."""
     try:
         r = subprocess.run(["schtasks", "/query", "/tn", TASK, "/xml"],
                            capture_output=True, timeout=10,

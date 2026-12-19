@@ -1,18 +1,5 @@
-"""At-rest encryption for saved chats and attachments.
-
-One random 32-byte master key per install, kept in key.dpapi and protected
-by Windows DPAPI for the current Windows user (the way browsers protect saved
-passwords): no password to type, and only this Windows user on this PC can
-open it. Separate keys are derived for encryption and for name hashing.
-
-The key is never created while encrypted data exists without it — that would
-silently split the data across two keys. A recovery file (the master key
-wrapped with a password) restores it after Windows is reinstalled.
-
-Records: AES-256-GCM, nonce || ciphertext, with associated data that binds
-each record to its place (so rows cannot be swapped). Files: FILE_MAGIC,
-then 1 MiB chunks sealed separately (bounded memory for large files).
-"""
+"""Per-install DPAPI key. Never replace a missing key while encrypted chats exist.
+Bind records to their location and authenticate files in bounded chunks."""
 from __future__ import annotations
 
 import ctypes
@@ -122,7 +109,6 @@ class Vault:
         self._mac = _derive(master, b"mac")
         self._master = master
 
-    # -- names --------------------------------------------------------------
     def token(self, *parts) -> str:
         """Stable, non-reversible name for e.g. a room id."""
         self.load()
@@ -133,7 +119,6 @@ class Vault:
         """Identifies the key (stored with the data to detect a wrong key)."""
         return self.token("key-check")
 
-    # -- records ------------------------------------------------------------
     def seal(self, data: bytes, aad: bytes = b"") -> bytes:
         self.load()
         nonce = os.urandom(_NONCE)
@@ -143,9 +128,7 @@ class Vault:
         self.load()
         return self._aes.decrypt(bytes(blob[:_NONCE]), bytes(blob[_NONCE:]), aad)
 
-    # -- files (chunked) ----------------------------------------------------
     def seal_file(self, src, dst, aad: bytes = b""):
-        """Encrypt file `src` into new file `dst` chunk by chunk."""
         self.load()
         with open(src, "rb") as fi, open(dst, "wb") as fo:
             fo.write(FILE_MAGIC)
@@ -191,7 +174,6 @@ class Vault:
         blob = base64.b64decode(line[3:])
         return AESGCM(self._master).decrypt(blob[:_NONCE], blob[_NONCE:], None).decode("utf-8")
 
-    # -- recovery file ------------------------------------------------------
     def export_recovery(self, password: str = "", accounts=()) -> bytes:
         """A recovery file for the master key. With `password` the content
         is wrapped (scrypt + AES-GCM); without one the file itself is the

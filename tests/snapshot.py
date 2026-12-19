@@ -145,8 +145,6 @@ def main():
     with asyncio.Runner() as runner, offline() as env:
         tools = runner.run(tool_list(env.server))
         obj = {"tools/list": tools, "calls": normalize(scenario(env), env.root)}
-        if env.compat:
-            print("SDK 2: test-only FastMCP -> MCPServer alias")
     raw = (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode()
     args.output.write_bytes(raw)
     print("snapshot:", len(raw), "bytes")
