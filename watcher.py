@@ -62,6 +62,7 @@ def _setup(session, args):
 
 
 def _announce(session, store, rooms, out_file, event):
+    pending = store.watch_pending(rooms, initial=True) if store else {}
     rec = {"event": event, "pid": session.pid,
            "account": ACC.label(session.account),
            "registered": store is not None}
@@ -72,6 +73,27 @@ def _announce(session, store, rooms, out_file, event):
         if rooms == set():
             rec["message"] = "No rooms are set to record automatically."
     _emit(rec, out_file)
+    _deliver(session, store, pending, out_file)
+
+
+def _deliver(session, store, pending, out_file):
+    for rid, rows in pending.items():
+        if any(m.get("attachment") for _, m in rows):
+            try:                      # links expire within days
+                store.fetch_attachments(rid, engine.fetch_to_file)
+            except Exception as e:
+                _emit({"event": "attachment_error", "room_id": rid,
+                       "reason": str(e)}, out_file)
+        name = session.room_name(rid)
+        label = ACC.label(session.account)
+        last = None
+        try:
+            for pos, m in rows:
+                _emit(dict(m, account=label, event="message", room_id=rid, room=name), out_file)
+                last = pos
+        finally:
+            if last is not None:
+                store.mark_delivered(rid, last)
 
 
 def main(argv=None):
@@ -135,9 +157,8 @@ def main(argv=None):
             if due and time.monotonic() < due:
                 cur[rid] = mtimes.get(rid, 0)
                 continue
-            new = []
             try:
-                store.capture(rid, session.fetcher(rid), committed=new)
+                store.capture(rid, session.fetcher(rid))
             except Exception as e:
                 cur[rid] = mtimes.get(rid, 0)
                 delay = min(300, delay * 2 if delay else args.interval)
@@ -147,18 +168,7 @@ def main(argv=None):
                            "reason": str(e)}, out_file)
             else:
                 failures.pop(rid, None)
-            if not new:
-                continue
-            if any(m.get("attachment") for m in new):
-                try:                      # links expire within days
-                    store.fetch_attachments(rid, engine.fetch_to_file)
-                except Exception as e:
-                    _emit({"event": "attachment_error", "room_id": rid,
-                           "reason": str(e)}, out_file)
-            name = session.room_name(rid)
-            label = ACC.label(session.account)
-            for m in new:
-                _emit(dict(m, account=label, event="message", room_id=rid, room=name), out_file)
+        _deliver(session, store, store.watch_pending(rooms), out_file)
         mtimes = cur
 
 

@@ -180,7 +180,7 @@ def label_account(label: str) -> dict:
         raise RuntimeError("Provide a nonblank label.")
     s = _get_session()
     _ACC.set_label(s.account, label)
-    return {"account": label}
+    return {"account": _ACC.label(s.account)}
 
 
 @mcp.tool()
@@ -397,7 +397,7 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
                 r = _save_attachments(st, rid)
                 if r:
                     title = _display_key(saved, f"{label} / {name}")
-                    saved[title] = dict(account=label, name=name, **r)
+                    saved[title] = r
         out["attachments_saved_now"] = saved
     out["settings"] = _ACC.settings()
     return out
@@ -409,7 +409,8 @@ def usage() -> dict:
     Only fully encrypted migration backups expire after 14 days."""
     accounts = {}
     for key, label in _ACC.registered_labels():
-        accounts[_display_key(accounts, label)] = dict(name=label, **_ACC.store(key).usage())
+        accounts[label] = _ACC.store(key).usage()
+        del accounts[label]["attachments_unconverted"]  # conversion diagnostic belongs to settings
     return {"data_folder": _ACC.base, "accounts": accounts}
 
 
@@ -447,7 +448,7 @@ def restore_key(path: str, password: str = "") -> dict:
         if os.path.basename(os.path.normpath(ud)) not in accounts:
             raise RuntimeError("Nothing restored. Log in with an account listed in this file.")
     _ACC.restore_key(master)
-    return {"restored": True, "accounts": [_ACC.label(k) for k in _ACC.registered()]}
+    return {"restored": True, "accounts": [label for _, label in _ACC.registered_labels()]}
 
 
 @mcp.tool()
@@ -495,14 +496,12 @@ def _resolve_any(s, query):
 
 
 def _account_keys(account):
-    keys = _ACC.registered()
     a = account.strip().lower()
-    if a:
-        # "name" must not also pick "name(2)".
-        labels = {k: _ACC.label(k).lower() for k in keys}
-        keys = ([k for k in labels if labels[k] == a] or
-                [k for k in labels if a in labels[k]])
-    return keys
+    if not a:
+        return _ACC.registered()
+    labels = {k: label.lower() for k, label in _ACC.registered_labels()}
+    return ([k for k in labels if labels[k] == a] or
+            [k for k in labels if a in labels[k]])
 
 
 def _one_tracked(query, account="", stores=None):
@@ -522,8 +521,8 @@ def _one_tracked(query, account="", stores=None):
 def track(room: str, auto: bool = True) -> dict:
     """Save a room (ID or part of the name, also one not readable now) for the logged-in account.
     auto=True records it from now on; use it only when the user wants that. auto=False keeps it
-    captured on demand only. auto_capture_running false means the scheduled task is off: ask the
-    user before running python install.py sync-on in the project folder, never without their yes."""
+    captured on demand only. auto_capture_running is true only if confirmed enabled.
+    Run python install.py sync-on in the project folder only with the user's consent."""
     s = _get_session()
     rid, name = _resolve_any(s, room)
     _ACC.store(s.account).track(rid, name, auto=auto)
@@ -547,9 +546,8 @@ def untrack(room: str, account: str = "") -> dict:
 def list_tracked() -> list:
     """List saved rooms by registered account with auto, attachment override, count and last_captured."""
     out = []
-    for key in _ACC.registered():
+    for key, label in _ACC.registered_labels():
         st = _ACC.store(key)
-        label = _ACC.label(key)
         for rid, info in st._rooms(counts=True).items():
             if info.get("tracked"):
                 out.append({

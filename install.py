@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from kakao import paths
-from kakao.task import TASK, scheduled_capture_on
+from kakao.task import TASK, task_state
 
 PY = sys.executable.replace("\\", "/")
 SERVER = os.path.join(HERE, "server.py").replace("\\", "/")
@@ -84,23 +84,44 @@ def _codex_block():
 
 
 def _codex_strip(text):
-    """Remove only our table and its children, preserving other blocks verbatim."""
+    """Parse complete statements so headers inside values are never mistaken for tables."""
     import tomllib
-    out, block, skip = [], [], False
+    out, block, header = [], [], None
     for line in io.StringIO(text):
-        if line.lstrip().startswith("["):
-            try:
-                header = tomllib.loads(line)
-                tomllib.loads("".join(block))  # not inside a multiline string or array
-            except tomllib.TOMLDecodeError:
-                pass
-            else:
-                skip = NAME in header.get("mcp_servers", {})
-                block.clear()
         block.append(line)
-        if not skip:
-            out.append(line)
+        try:
+            item = tomllib.loads("".join(block))
+        except tomllib.TOMLDecodeError:
+            continue
+        if block[0].lstrip().startswith("["):
+            header = item
+        if header is None:
+            ours = NAME in item.get("mcp_servers", {})
+        elif header == {"mcp_servers": {}}:
+            ours = NAME in item
+        else:
+            ours = NAME in header.get("mcp_servers", {})
+        if not ours:
+            out.extend(block)
+        block.clear()
+    out.extend(block)
     return "".join(out)
+
+
+def _codex_present(text, verify=False):
+    try:
+        import tomllib
+    except ImportError:
+        header = "[mcp_servers.%s]" % NAME
+        return (text.count(header) == 1 and SERVER in text) if verify else header in text
+    try:
+        servers = tomllib.loads(text).get("mcp_servers", {})
+        if not verify:
+            return isinstance(servers, dict) and NAME in servers
+        target = servers[NAME]["args"][0]
+        return target.replace("\\", "/").lower() == SERVER.lower()
+    except (ValueError, TypeError, LookupError, AttributeError):
+        return False
 
 
 def _codex_add(remove):
@@ -111,29 +132,30 @@ def _codex_add(remove):
     try:
         import tomllib
         before = tomllib.loads(text)
+        old = before.setdefault("mcp_servers", {})
+        if not isinstance(old, dict):
+            return "config.toml: NOT changed (mcp_servers is not a table)"
+        if remove and NAME not in old:
+            return "config.toml: not present"
         new = _codex_strip(text).rstrip() + "\n"
         if not remove:
             new += "\n" + _codex_block()
-        if new == text:
-            return "config.toml: no change"
         after = tomllib.loads(new)
     except (ImportError, ValueError) as e:
         return "config.toml: NOT changed (cannot verify TOML: %s)" % e
-    old = before.setdefault("mcp_servers", {})
     updated = after.setdefault("mcp_servers", {})
-    if not isinstance(old, dict) or not isinstance(updated, dict):
-        return "config.toml: NOT changed (mcp_servers is not a table)"
-    had = NAME in old
+    if not isinstance(updated, dict) or (NAME in updated) == remove:
+        return "config.toml: NOT changed (cannot verify registration)"
     old.pop(NAME, None)
     updated.pop(NAME, None)
     if before != after:
         return "config.toml: NOT changed (unrelated settings would change)"
+    if new == text:
+        return "config.toml: no change"
     _backup(CODEX)
     with open(CODEX, "w", encoding="utf-8") as f:
         f.write(new)
-    if remove:
-        return "config.toml: %s" % ("removed" if had else "not present")
-    return "config.toml: registered"
+    return "config.toml: " + ("removed" if remove else "registered")
 
 
 # skill files
@@ -184,7 +206,7 @@ def _skill(remove):
     return "\n".join(lines)
 
 
-def _sync_task(remove):
+def _sync_task(remove, enabled=True):
     import subprocess
     if remove:
         r = subprocess.run(["schtasks", "/delete", "/tn", TASK, "/f"],
@@ -201,23 +223,25 @@ def _sync_task(remove):
                        capture_output=True, text=True)
     if r.returncode != 0:
         return "%s: failed (%s)" % (TASK, (r.stderr or r.stdout).strip())
+    if not enabled:
+        r = subprocess.run(["schtasks", "/change", "/tn", TASK, "/disable"],
+                           capture_output=True)
+        if r.returncode:
+            return "%s: disable failed; task may be enabled" % TASK
+    if task_state() is not enabled:
+        return "%s: verification failed; check the task's enabled state" % TASK
+    if not enabled:
+        return "%s: refreshed (kept disabled)" % TASK
     return "%s: every 3 minutes while you are logged in; log %s" % (TASK, log)
 
 
 def _refresh_task():
     """An existing task is re-made so it points at this folder and the
     current data folder; a task the user disabled stays disabled."""
-    import subprocess
-    r = subprocess.run(["schtasks", "/query", "/tn", TASK], capture_output=True)
-    if r.returncode != 0:
-        return None
-    was_on = scheduled_capture_on()
-    msg = _sync_task(False)
-    if not was_on:
-        subprocess.run(["schtasks", "/change", "/tn", TASK, "/disable"],
-                       capture_output=True)
-        msg += " (kept disabled)"
-    return msg
+    enabled = task_state()
+    if enabled is None:
+        return "%s: not found or query failed; not changed" % TASK
+    return _sync_task(False, enabled)
 
 
 def _status():
@@ -233,7 +257,7 @@ def _status():
         if kind == "json":
             present = NAME in (json.loads(txt).get("mcpServers") or {})
         else:
-            present = ("[mcp_servers.%s]" % NAME) in txt
+            present = _codex_present(txt)
         lines.append("%-12s %s" % (label, "registered" if present else "-"))
     return "\n".join(lines)
 
@@ -292,7 +316,7 @@ def _doctor():
     if os.path.isfile(CODEX):
         with open(CODEX, encoding="utf-8") as f:
             txt = f.read()
-        line(txt.count("[mcp_servers.%s]" % NAME) == 1 and SERVER in txt,
+        line(_codex_present(txt, verify=True),
              "Codex MCP registered once, to this folder",
              "python install.py add, then restart Codex")
     for label, root in _skill_dirs():
@@ -337,12 +361,14 @@ def _doctor():
                 line(acc.is_registered(key), "logged-in account registered",
                      "only if it is the user's OWN account: after restart, call the "
                      "register_account tool")
-            bad_rows, pending = acc.inspect_stores()
+            bad_rows, pending, skipped = acc.inspect_stores()
+            if skipped:
+                print("INFO %d unregistered account store(s) skipped" % skipped)
             if "WAL" in pending:
                 line(False, "unverified logs (active WAL)", "close capture clients and retry")
                 pending.remove("WAL")
             elif "store setup" not in pending:
-                line(True, "saved logs open with this Windows user's key")
+                line(True, "registered accounts' saved logs open with this Windows user's key")
             if pending:
                 line(False, "pending " + ", ".join(sorted(pending)), "python install.py add")
             if bad_rows:
@@ -353,9 +379,9 @@ def _doctor():
                  "key with the restore_key tool and its recovery file" % e)
     except Exception as e:
         line(False, "settings", str(e))
-    print("INFO scheduled capture (%s): %s" % (TASK, "on" if scheduled_capture_on() else
-                                               "off (optional, only if the user asks: "
-                                               "python install.py sync-on)"))
+    print("INFO scheduled capture (%s): %s" % (TASK, {
+        True: "on", False: "off (optional, only if the user asks: python install.py sync-on)",
+        None: "unknown (task absent or query failed)"}[task_state()]))
     print("INFO a room is readable after a message arrives in it or it is opened "
           "once since KakaoTalk started; the first read takes ~30-60 s.")
     print("%d problem(s)." % bad)
@@ -385,9 +411,7 @@ def main(argv=None):
     print(_skill(remove))
     if not remove:
         print(_settings_first_run())
-        t = _refresh_task()
-        if t:
-            print(t)
+        print(_refresh_task())
     print("Done. Restart open Claude / Codex / Antigravity sessions to apply.")
     return 0
 

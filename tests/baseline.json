@@ -267,7 +267,7 @@
       },
       {
         "name": "track",
-        "description": "Save a room (ID or part of the name, also one not readable now) for the logged-in account.\n    auto=True records it from now on; use it only when the user wants that. auto=False keeps it\n    captured on demand only. auto_capture_running false means the scheduled task is off: ask the\n    user before running python install.py sync-on in the project folder, never without their yes.",
+        "description": "Save a room (ID or part of the name, also one not readable now) for the logged-in account.\n    auto=True records it from now on; use it only when the user wants that. auto=False keeps it\n    captured on demand only. auto_capture_running is true only if confirmed enabled.\n    Run python install.py sync-on in the project folder only with the user's consent.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1055,7 +1055,6 @@
         "data_folder": "<TEMP>/data",
         "accounts": {
           "Nova": {
-            "name": "Nova",
             "database_bytes": 49152,
             "encrypted_files_bytes": 47,
             "readable_bytes": 0,
@@ -1068,15 +1067,12 @@
               }
             },
             "attachments_skipped": 0,
-            "attachments_unconverted": 0,
             "rooms": {
               "Moon Lab": {
-                "name": "Moon Lab",
                 "messages": 4,
                 "attachment_bytes": 11
               },
               "Moon Dock": {
-                "name": "Moon Dock",
                 "messages": 1,
                 "attachment_bytes": 0
               }
