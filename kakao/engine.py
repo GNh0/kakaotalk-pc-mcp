@@ -23,6 +23,7 @@ ENTROPY_MIN = 26       # distinct bytes in a 32-byte window (real DEKs observed 
 # SQLite header signature we expect after decrypting page 1, bytes 16..23:
 #   page_size=4096 (10 00), write/read format (1|2), reserved=80 (50),
 #   max/min/leaf payload fractions (40 20 20).
+_HEADER_TAIL = b"\x50\x40\x20\x20"
 
 
 # process / path discovery
@@ -146,46 +147,42 @@ class KeyScanner:
         self._arr = (np.frombuffer(b"".join(self._cands), dtype=np.uint8)
                      .reshape(len(self._cands), 32)) if self._cands else np.empty((0, 32), np.uint8)
 
-    @staticmethod
-    def _page1_probe(edb_path):
-        with open(edb_path, "rb") as f:
-            pg = f.read(PAGE)
-        iv = np.frombuffer(pg[PAGE - RESERVE:PAGE - RESERVE + IV_LEN], dtype=np.uint8)
-        return iv, pg[16:32]
-
     def find_keys(self, targets):
-        """targets: {room_id: edb_path}.  Returns {room_id: 32-byte key}."""
-        probes = []
-        ids = []
+        """targets: {room_id: edb_path}.  Returns {room_id: 32-byte key}.
+        Each candidate decrypts every page-1 probe at once; a byte search for the
+        fixed header bytes replaces per-candidate array work."""
+        ids, ivs, cts = [], [], []
         for rid, path in targets.items():
             try:
-                iv, ct0 = self._page1_probe(path)
+                with open(path, "rb") as f:
+                    pg = f.read(PAGE)
             except OSError:
                 continue
+            if len(pg) < PAGE:
+                continue
             ids.append(rid)
-            probes.append((iv, ct0))
+            ivs.append(pg[PAGE - RESERVE:PAGE - RESERVE + IV_LEN])
+            cts.append(pg[16:32])
         if not ids or not self._cands:
             return {}
-        iv_all = np.stack([p[0] for p in probes])         # (nt,16)
-        ct0cat = b"".join(bytes(p[1]) for p in probes)     # nt*16 bytes
-        nt = len(ids)
-        found = {}
-        remaining = set(range(nt))
+        size = 16 * len(ids)
+        ct = b"".join(cts)
+        iv = int.from_bytes(b"".join(ivs), "little")
+        found, remaining = {}, set(range(len(ids)))
         for c in self._cands:
-            if not remaining:
-                break
-            dec = Cipher(algorithms.AES(c), modes.ECB()).decryptor()
-            raw = np.frombuffer(dec.update(ct0cat) + dec.finalize(),
-                                dtype=np.uint8).reshape(nt, 16)
-            pt = raw ^ iv_all
-            ok = ((pt[:, 0] == 0x10) & (pt[:, 1] == 0x00) & (pt[:, 4] == 0x50)
-                  & (pt[:, 5] == 0x40) & (pt[:, 6] == 0x20) & (pt[:, 7] == 0x20)
-                  & ((pt[:, 2] == 1) | (pt[:, 2] == 2))
-                  & ((pt[:, 3] == 1) | (pt[:, 3] == 2)))
-            for idx in np.nonzero(ok)[0]:
-                if idx in remaining:
-                    found[ids[idx]] = c
-                    remaining.discard(idx)
+            raw = Cipher(algorithms.AES(c), modes.ECB()).decryptor().update(ct)
+            pt = (int.from_bytes(raw, "little") ^ iv).to_bytes(size, "little")
+            pos = pt.find(_HEADER_TAIL)
+            while pos != -1:
+                i, off = divmod(pos, 16)
+                head = pt[16 * i:16 * i + 4]
+                if (off == 4 and i in remaining and head[:2] == b"\x10\x00"
+                        and head[2] in (1, 2) and head[3] in (1, 2)):
+                    found[ids[i]] = c
+                    remaining.discard(i)
+                    if not remaining:
+                        return found
+                pos = pt.find(_HEADER_TAIL, pos + 1)
         return found
 
     def find_key(self, edb_path):

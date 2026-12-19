@@ -189,6 +189,22 @@ def test_session_cache_and_paging(env):
         session.messages("999")
 
 
+def test_key_search_on_real_pages(env):
+    """The real key finder matches each file to its own key among noise candidates."""
+    scanner = object.__new__(env.real_scanner)
+    noise = [hashlib.sha256(b"noise %d" % i).digest() for i in range(300)]
+    scanner._cands = noise[:150] + [KEYS["102"], KEYS["101"]] + noise[150:]
+    files = {}
+    for name in ("101", "102", "103"):
+        files[name] = str(env.root / f"chatLogs_{name}.edb")
+        edb(Path(files[name]), name, chat_image(chat_rows(3)))
+    files["short"] = str(env.root / "short.edb")
+    Path(files["short"]).write_bytes(b"x" * 100)
+    files["missing"] = str(env.root / "missing.edb")
+    assert scanner.find_keys(files) == {"101": KEYS["101"], "102": KEYS["102"]}
+    assert scanner.find_key(files["102"]) == KEYS["102"]
+
+
 def test_unreadable_room_checked_once_per_snapshot(env):
     """A room without a key in memory must not cost a full key pass on every call."""
     user(env)

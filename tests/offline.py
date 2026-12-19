@@ -109,6 +109,7 @@ def offline():
 
         mp.setattr(engine, "_read_private_rw", forbidden)
         mp.setattr(engine, "find_kakao_pid", lambda: env.pid)
+        env.real_scanner = engine.KeyScanner
         mp.setattr(engine, "KeyScanner", Scanner)
         mp.setattr(engine, "fetch_to_file", fetch)
         # Re-import entry points: Accounts and host paths are bound at import time.
