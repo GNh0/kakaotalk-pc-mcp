@@ -1,7 +1,8 @@
 """State of the optional Windows scheduled task that records auto rooms."""
 
-import re
+import codecs
 import subprocess
+import xml.etree.ElementTree as ET
 
 TASK = "KakaoTalkSync"
 
@@ -15,5 +16,12 @@ def scheduled_capture_on() -> bool:
         return False
     if r.returncode != 0:
         return False
-    # The XML only carries <Enabled>false</Enabled> when the task is disabled.
-    return not re.search(rb"<Enabled>\s*false\s*</Enabled>", r.stdout, re.I)
+    utf16 = r.stdout.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    try:
+        task = ET.fromstring(r.stdout.decode("utf-16" if utf16 else "utf-8-sig"))
+    except (UnicodeError, ET.ParseError):
+        return False
+    if task.tag.split("}")[-1] != "Task":
+        return False
+    enabled = task.findtext("{*}Settings/{*}Enabled", "true")
+    return enabled.strip().lower() in ("true", "1")

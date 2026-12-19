@@ -1054,7 +1054,7 @@
       "result": {
         "data_folder": "<TEMP>/data",
         "accounts": {
-          "orbit-a": {
+          "Nova": {
             "name": "Nova",
             "database_bytes": 49152,
             "encrypted_files_bytes": 47,
@@ -1070,12 +1070,12 @@
             "attachments_skipped": 0,
             "attachments_unconverted": 0,
             "rooms": {
-              "101": {
+              "Moon Lab": {
                 "name": "Moon Lab",
                 "messages": 4,
                 "attachment_bytes": 11
               },
-              "102": {
+              "Moon Dock": {
                 "name": "Moon Dock",
                 "messages": 1,
                 "attachment_bytes": 0

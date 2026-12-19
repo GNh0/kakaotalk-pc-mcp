@@ -115,6 +115,14 @@ def safe_name(name, limit=60):
     return (s[:limit].rstrip(". ") or "_")
 
 
+def _display_key(entries, name):
+    key, n = name, 2
+    while key in entries:
+        key = f"{name} ({n})"
+        n += 1
+    return key
+
+
 def _unique(path):
     base, ext = os.path.splitext(path)
     n = 2
@@ -304,6 +312,14 @@ class Accounts:
 
     def registered(self):
         return [k for k, e in self._all().items() if e.get("registered")]
+
+    def registered_labels(self):
+        """Display keys for reports must not fall back to a folder ID."""
+        acc = self._all()
+        for key, entry in acc.items():
+            if entry.get("registered"):
+                named = entry.get("label") or entry.get("name")
+                yield key, self._label(key if named else None, acc)
 
     def label(self, key):
         return self._label(key, self._all() if key else {})
@@ -604,13 +620,13 @@ class Store:
                 self._put_room(con, room_id, last=last)   # never moves backwards
         return fresh
 
-    def capture(self, room_id, fetch, page=1000):
-        """Fetch outside transactions: latest page first, then page forward with overlap."""
+    def capture(self, room_id, fetch, page=1000, *, committed=None):
+        """Append each committed page so callers keep it even if the next fetch fails."""
+        written = [] if committed is None else committed
         last = self.last_sent_at(room_id)
         if not last:
-            written = self._write_batch(room_id, fetch(None, page, False))
+            written += self._write_batch(room_id, fetch(None, page, False))
         else:
-            written = []
             since = max(0, last - 2)
             while True:
                 batch = fetch(since, page, True)
@@ -1156,7 +1172,8 @@ class Store:
                 count += 1
                 if rid in by_room:
                     info = self._unpack(blob, fmt, self._aad("room", rid))
-                    rooms[info["room_id"]] = dict(name=info["name"], **by_room[rid])
+                    name = info["name"]
+                    rooms[_display_key(rooms, name)] = dict(name=name, **by_room[rid])
 
         def size_of(path):
             total = 0
