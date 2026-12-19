@@ -1,28 +1,4 @@
-"""KakaoTalk real-time log updater.
-
-Keeps the per-room logs up to date automatically: it watches the chat database
-for incoming messages and appends the new (decrypted) ones to each tracked
-room's log — the same logs `sync` writes and `read_log` reads. It also prints
-each new message as one JSON line (NDJSON) for live viewing.
-
-This only captures into logs; reading/summarizing is the caller's job.
-
-New incoming messages land in chatLogs_<room>.edb-wal (the room need not be
-open), which loads that room's key into KakaoTalk's memory; the watcher notices
-the change, decrypts the new rows and appends them.
-
-Usage:
-    python watcher.py [--rooms id,id,...] [--all] [--interval 3] [--out FILE]
-
-  --rooms     room ids/names to watch (default: the account's watchlist)
-  --all       watch every readable room instead of the watchlist
-
-Only registered accounts are read; each writes to its own logs. If another
-account logs in, the watcher switches to that account's logs, or reads
-nothing while an unregistered account is logged in.
-  --interval  seconds between checks (default 3)
-  --out       also append NDJSON to FILE
-"""
+"""Watch registered accounts for room changes and emit new messages as NDJSON."""
 from __future__ import annotations
 
 import argparse
@@ -35,6 +11,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from kakao import engine, paths
+from kakao.rooms import split_rooms
 from kakao.store import Accounts
 
 ACC = Accounts(paths.data_dir())
@@ -64,17 +41,13 @@ def _mtimes(chat_dir, rooms):
 
 
 def _setup(session, args):
-    """(store, rooms) for the session's account, or (None, None) when the
-    account is not registered (then nothing is read or logged)."""
-    if not ACC.is_registered(session.account):
+    if not ACC.check_session(session, refresh=True):
         return None, None
-    ACC.note(session.account, session.own_name())
     store = ACC.store(session.account)
-    explicit = set(x for x in args.rooms.replace(",", " ").split() if x)
+    explicit = set(split_rooms(args.rooms))
     if args.all:
-        return store, None  # every room; readable ones get captured
+        return store, None
     if explicit:
-        # resolve names/ids against readable + all rooms of this account
         session.readable_rooms()
         rooms = set()
         for q in explicit:
@@ -85,7 +58,7 @@ def _setup(session, args):
                     if q.lower() in session.room_name(cid).lower():
                         rooms.add(str(cid))
         return store, rooms
-    return store, set(store.auto_rooms().keys())
+    return store, set(store.auto_rooms())
 
 
 def _announce(session, store, rooms, out_file, event):
@@ -114,10 +87,15 @@ def main(argv=None):
     if pid is None:
         _emit({"event": "error", "message": "KakaoTalk is not running."}, out_file)
         return 1
+
+    def setup(event):
+        store, rooms = _setup(session, args)
+        mtimes = _mtimes(session.chat_dir, rooms) if store else {}
+        _announce(session, store, rooms, out_file, event)
+        return store, rooms, mtimes
+
     session = engine.KakaoSession(pid)
-    store, rooms = _setup(session, args)
-    mtimes = _mtimes(session.chat_dir, rooms) if store else {}
-    _announce(session, store, rooms, out_file, "watching")
+    store, rooms, mtimes = setup("watching")
 
     while True:
         time.sleep(args.interval)
@@ -127,28 +105,19 @@ def main(argv=None):
             while engine.find_kakao_pid() is None:
                 time.sleep(args.interval)
             npid = engine.find_kakao_pid()
-        user_dir = engine.find_user_dir()
-        if npid != session.pid or user_dir != session.user_dir:
-            prev = session.account
-            session = engine.KakaoSession(npid, user_dir=user_dir)
-            if session.account != prev:
-                # another account logged in: switch to its own logs, or stop
-                # reading entirely if it is not registered
-                store, rooms = _setup(session, args)
-                mtimes = _mtimes(session.chat_dir, rooms) if store else {}
-                _announce(session, store, rooms, out_file, "account_changed")
-                continue
-        # registration may change while running (register/unregister_account)
+        prev = session.account
+        session = engine.current_session(npid, session)
+        if session.account != prev:
+            store, rooms, mtimes = setup("account_changed")
+            continue
         if (store is not None) != ACC.is_registered(session.account):
-            store, rooms = _setup(session, args)
-            mtimes = _mtimes(session.chat_dir, rooms) if store else {}
-            _announce(session, store, rooms, out_file, "registration_changed")
+            store, rooms, mtimes = setup("registration_changed")
             continue
         if store is None:
             continue
         if not args.all and not args.rooms.strip():
             # follow track/untrack made while running (default watchlist mode)
-            wl = set(store.auto_rooms().keys())
+            wl = set(store.auto_rooms())
             if wl != rooms:
                 rooms = wl
                 _announce(session, store, rooms, out_file, "watchlist_changed")
@@ -158,7 +127,7 @@ def main(argv=None):
         mtimes = cur
         for rid in changed:
             try:
-                new = store.capture(rid, session.fetcher(rid))   # into the room's log
+                new = store.capture(rid, session.fetcher(rid))
             except Exception as e:
                 _emit({"event": "unreadable", "room_id": rid,
                        "reason": str(e)}, out_file)
@@ -172,12 +141,9 @@ def main(argv=None):
                     _emit({"event": "attachment_error", "room_id": rid,
                            "reason": str(e)}, out_file)
             name = session.room_name(rid)
+            label = ACC.label(session.account)
             for m in new:
-                rec = ACC.label_message(m, session.account)
-                rec["event"] = "message"
-                rec["room_id"] = rid
-                rec["room"] = name
-                _emit(rec, out_file)
+                _emit(dict(m, account=label, event="message", room_id=rid, room=name), out_file)
 
 
 if __name__ == "__main__":

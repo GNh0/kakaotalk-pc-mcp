@@ -1,15 +1,4 @@
-"""KakaoTalk local MCP server (read-only).
-
-A local stdio MCP server that reads the KakaoTalk for Windows chat database
-directly. It locates the running KakaoTalk process, pulls per-room keys from
-its memory, and decrypts chat logs on demand. Callers only ever receive
-plaintext — rooms, sender names, message text and attachment URLs.
-
-Requirements: KakaoTalk must be running and logged in on this PC with a
-*registered* account (see register_account). A room is readable once it has
-been active this session (a message arrived or it was opened), which loads its
-key into memory. Each registered account has its own watchlist and logs.
-"""
+"""Read-only local KakaoTalk MCP server over stdio."""
 from __future__ import annotations
 
 import datetime
@@ -19,12 +8,18 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:
+    from mcp.server.fastmcp import FastMCP as MCPServer
 
 from kakao import engine, paths
-from kakao.store import KINDS, Accounts, _ext, _unique, safe_name
+from kakao.rooms import any_matches, matches, split_rooms
+from kakao.store import (FILE_TIME, KINDS, TIME_FORMAT, Accounts, _checksum, _ext,
+                         _nice_name, _unique, _urls, safe_name)
+from kakao.task import scheduled_capture_on
 
-mcp = FastMCP("kakaotalk-local")
+mcp = MCPServer("kakaotalk-local")
 
 _ACC = Accounts(paths.data_dir())
 
@@ -33,9 +28,6 @@ _session = None
 
 
 def _get_session(require_registered=True):
-    """Return a cached KakaoSession, rebuilding if KakaoTalk restarted or the
-    logged-in account changed (a different user folder became active).
-    Refuses (by default) when the logged-in account is not registered."""
     global _session
     with _lock:
         pid = engine.find_kakao_pid()
@@ -43,24 +35,13 @@ def _get_session(require_registered=True):
             _session = None
             raise RuntimeError(
                 "KakaoTalk is not running. Start and log in to KakaoTalk, then retry.")
-        user_dir = engine.find_user_dir()
-        if _session is None or _session.pid != pid or _session.user_dir != user_dir:
-            _session = engine.KakaoSession(pid, user_dir=user_dir)
-        s = _session
-    registered = _ACC.is_registered(s.account)
+        s = _session = engine.current_session(pid, _session)
+    registered = _ACC.check_session(s)
     if require_registered and not registered:
         raise RuntimeError(
             "The logged-in KakaoTalk account is not registered, so it is not read "
             "or logged. If it is your own account, call register_account().")
-    # read the profile name only for registered accounts — nothing at all is
-    # read from an unregistered account
-    if registered and not s._own_name:
-        _ACC.note(s.account, s.own_name())
     return s
-
-
-def _store(s):
-    return _ACC.store(s.account)
 
 
 _SETUP_Q = ("First-time setting not chosen yet. Ask the user once whether to save "
@@ -80,14 +61,12 @@ _SETUP_Q = ("First-time setting not chosen yet. Ask the user once whether to sav
 
 
 def _with_setup(out):
-    """Add the one-time setup question while it is unanswered."""
     if _ACC.settings().get("save_attachments") is None:
         out["setup_question"] = _SETUP_Q
     return out
 
 
 def _save_attachments(st, rid, limit=0):
-    """Save copies of the room's new attachments if the user chose to."""
     try:
         r = st.fetch_attachments(rid, engine.fetch_to_file, limit=limit)
     except Exception as e:
@@ -97,44 +76,47 @@ def _save_attachments(st, rid, limit=0):
 
 def _fmt_time(ts):
     try:
-        return datetime.datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.datetime.fromtimestamp(int(ts)).strftime(TIME_FORMAT)
     except (ValueError, OSError, TypeError):
         return str(ts)
 
 
 def _resolve_room(s, query):
-    """Map a room query (exact id, or a substring of the room name) to a room id.
-
-    Only considers rooms that are readable right now. If nothing matches,
-    re-reads KakaoTalk's memory once (a long-lived server would otherwise
-    never see rooms that became active after its first scan).
-    """
-    q = str(query).strip()
+    # Retry once: a previously unreadable room may have become active.
     for refresh in (False, True):
         if refresh:
             s._rooms = None          # also reload room titles
         rooms = s.readable_rooms(refresh=refresh)
-        for r in rooms:
-            if r["room_id"] == q:
-                return r["room_id"]
-        matches = [r for r in rooms if q and q.lower() in r["name"].lower()]
-        if len(matches) == 1:
-            return matches[0]["room_id"]
-        if len(matches) > 1:
-            names = "; ".join("%s (%s)" % (m["name"], m["room_id"]) for m in matches[:8])
+        hits = matches(query, ((r["room_id"], r["name"]) for r in rooms))
+        if len(hits) == 1:
+            return hits[0][0]
+        if hits:
+            names = _room_names(hits)
             raise RuntimeError("Ambiguous room '%s'. Matches: %s" % (query, names))
     raise RuntimeError(
         "No readable room matches '%s'. Use list_rooms to see what is readable now."
         % query)
 
 
-def _decorate(messages, account_key):
-    out = []
-    for m in messages:
-        m = _ACC.label_message(m, account_key)
-        m["sent_at_str"] = _fmt_time(m.get("sent_at"))
-        out.append(m)
-    return out
+def _room_names(hits):
+    return "; ".join("%s (%s)" % (name, rid) for rid, name in hits[:8])
+
+
+def _decorate(messages, label):
+    return [dict(m, account=label, sent_at_str=_fmt_time(m.get("sent_at"))) for m in messages]
+
+
+def _response(rid, name, key, messages, **fields):
+    label = _ACC.label(key)
+    return {"room_id": rid, "name": name, "account": label, **fields,
+            "count": len(messages), "messages": _decorate(messages, label)}
+
+
+def _filter(keyword, sender):
+    kw, sd = keyword.strip().lower(), sender.strip().lower()
+    if kw or sd:
+        return lambda m: ((not kw or kw in (m.get("text") or "").lower()) and
+                          (not sd or sd in (m.get("author") or "").lower()))
 
 
 @mcp.tool()
@@ -153,7 +135,7 @@ def status() -> dict:
         "account": _ACC.label(s.account),
         "registered": _ACC.is_registered(s.account),
     }
-    out["auto_capture_running"] = _auto_capture_on()
+    out["auto_capture_running"] = scheduled_capture_on()
     if out["registered"]:
         out["readable_room_count"] = len(s.readable_rooms())
         out["note"] = ("A room is readable once it has been active this session. "
@@ -211,14 +193,8 @@ def list_rooms() -> list:
     it or mark it read.
     """
     s = _get_session()
-    out = []
-    for r in s.readable_rooms():
-        out.append({
-            "room_id": r["room_id"],
-            "name": r["name"],
-            "last_active": _fmt_time(r["mtime"]),
-        })
-    return out
+    return [{"room_id": r["room_id"], "name": r["name"], "last_active": _fmt_time(r["mtime"])}
+            for r in s.readable_rooms()]
 
 
 @mcp.tool()
@@ -231,9 +207,8 @@ def read_room(room: str, limit: int = 30) -> dict:
     """
     s = _get_session()
     rid = _resolve_room(s, room)
-    msgs = _decorate(s.messages(rid, limit=max(1, min(int(limit), 300))), s.account)
-    return {"room_id": rid, "name": s.room_name(rid), "account": _ACC.label(s.account),
-            "count": len(msgs), "messages": msgs}
+    msgs = s.messages(rid, limit=max(1, min(int(limit), 300)))
+    return _response(rid, s.room_name(rid), s.account, msgs)
 
 
 @mcp.tool()
@@ -246,20 +221,10 @@ def search_room(room: str, keyword: str = "", sender: str = "",
     """
     s = _get_session()
     rid = _resolve_room(s, room)
-    # pull a generous window then filter in-process
     pool = s.messages(rid, limit=2000)
-    kw = keyword.strip().lower()
-    sd = sender.strip().lower()
-    hits = []
-    for m in pool:
-        if kw and kw not in (m.get("text") or "").lower():
-            continue
-        if sd and sd not in (m.get("author") or "").lower():
-            continue
-        hits.append(m)
-    hits = _decorate(hits[-max(1, min(int(limit), 300)):], s.account)
-    return {"room_id": rid, "name": s.room_name(rid), "account": _ACC.label(s.account),
-            "count": len(hits), "messages": hits}
+    match = _filter(keyword, sender)
+    hits = [m for m in pool if match(m)] if match else pool
+    return _response(rid, s.room_name(rid), s.account, hits[-max(1, min(int(limit), 300)):])
 
 
 @mcp.tool()
@@ -277,11 +242,12 @@ def new_messages(since: int, room: str = "") -> dict:
     else:
         targets = [{"room_id": r["room_id"], "name": r["name"]}
                    for r in s.readable_rooms()]
+    label = _ACC.label(s.account)
     skipped = []
     for t in targets:
         try:
             msgs = _decorate(s.messages(t["room_id"], limit=200, since=int(since)),
-                             s.account)
+                             label)
         except Exception as e:
             # report it: a silent skip would look like "no new messages"
             skipped.append({"room_id": t["room_id"], "name": t["name"],
@@ -291,7 +257,7 @@ def new_messages(since: int, room: str = "") -> dict:
             result.append({"room_id": t["room_id"], "name": t["name"],
                            "messages": msgs})
     out = {"since": since, "since_str": _fmt_time(since),
-           "account": _ACC.label(s.account), "rooms": result}
+           "account": label, "rooms": result}
     if skipped:
         out["skipped"] = skipped
     return out
@@ -310,8 +276,7 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
                                         "kakao_media")
     hit = _one_tracked(room, account)
     if hit:
-        key, rid, _name = hit
-        st = _ACC.store(key)
+        rid, _name, key, st = hit
         m = st.find_message(rid, log_id)
         if m:
             paths = st.export_attachment(rid, m, save_dir)
@@ -329,13 +294,13 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
     att = target.get("attachment")
     if not att:
         raise RuntimeError("Message %s has no downloadable attachment." % log_id)
-    urls = [att["url"]] if att.get("url") else [u for u in att.get("urls") or [] if u]
+    urls = _urls(att)
     if not urls:
         raise RuntimeError("Attachment has no link (type=%s)." % target.get("type"))
     os.makedirs(save_dir, exist_ok=True)
     paths = []
     stamp = datetime.datetime.fromtimestamp(int(target.get("sent_at") or 0)) \
-        .strftime("%Y-%m-%d_%H%M")
+        .strftime(FILE_TIME)
     for i, url in enumerate(urls):
         tmp = os.path.join(save_dir, ".kakao-%s.part" % os.urandom(6).hex())
         try:
@@ -346,20 +311,16 @@ def download_attachment(room: str, log_id: int, save_dir: str = "",
                 raise RuntimeError("The link has expired (HTTP %s) and no copy was "
                                    "saved, so this attachment cannot be retrieved." % code)
             raise
-        want = (att.get("sha1s") or [None] * len(urls))[i] if att.get("kind") == "images" \
-            else att.get("sha1")
+        want = _checksum(att, i)
         if want and str(want).lower() != sha:
             os.remove(tmp)
             raise RuntimeError("The download does not match KakaoTalk's checksum; "
                                "try again.")
-        if att.get("kind") == "file" and att.get("name"):
-            nice = safe_name(att["name"], 120)
-        else:
+        meta = att
+        if not (att.get("kind") == "file" and att.get("name")):
             with open(tmp, "rb") as f:
-                ext = _ext(att, f.read(16))
-            label = {"image": "사진", "images": "사진", "video": "동영상"}.get(
-                att.get("kind"), "첨부")
-            nice = "%s_%s%s%s" % (stamp, label, "_%d" % (i + 1) if len(urls) > 1 else "", ext)
+                meta = dict(att, ext=_ext(att, f.read(16)))
+        nice = _nice_name(meta, i if len(urls) > 1 else None, stamp)
         dest = _unique(os.path.join(save_dir, nice))
         os.replace(tmp, dest)
         paths.append(dest)
@@ -405,8 +366,7 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
         if not hit:
             raise RuntimeError("'%s' is not a saved room; read it with read_log first."
                                % room)
-        key, rid, name = hit
-        st = _ACC.store(key)
+        rid, name, key, st = hit
         if att is not None:
             st.set_room_attachments(rid, None if att == "default" else att)
             r = _save_attachments(st, rid)
@@ -433,17 +393,19 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
         change["save_attachments"] = att
     if change:
         _ACC.set_settings(**change)
+    stores = {}
     if enc is not None and enc != _ACC.settings()["encrypt_logs"]:
-        out["rooms_converted"] = _ACC.set_encryption(enc)
+        out["rooms_converted"] = _ACC.set_encryption(enc, stores)
     if _ACC.settings().get("save_attachments") and change:
         # links expire: save what is still available right away
         saved = {}
         for key in _ACC.registered():
-            st = _ACC.store(key)
+            st = _ACC.store(key, stores)
+            label = _ACC.label(key)
             for rid, name in st.watchlist().items():
                 r = _save_attachments(st, rid)
                 if r:
-                    saved["%s / %s" % (_ACC.label(key), name)] = r
+                    saved["%s / %s" % (label, name)] = r
         out["attachments_saved_now"] = saved
     out["settings"] = _ACC.settings()
     return out
@@ -517,8 +479,7 @@ def export_log(room: str, save_dir: str = "", account: str = "") -> dict:
     if not hit:
         raise RuntimeError("'%s' is not saved for any registered account; read it "
                            "with read_log first." % room)
-    key, rid, name = hit
-    st = _ACC.store(key)
+    rid, name, key, st = hit
     safe = safe_name(name)
     folder = save_dir or os.path.join(os.path.expanduser("~"), "Downloads",
                                       "kakao_export", safe)
@@ -545,65 +506,34 @@ def export_log(room: str, save_dir: str = "", account: str = "") -> dict:
 
 
 def _resolve_any(s, query):
-    """Resolve a room query to (room_id, name) across ALL known rooms, not just
-    readable ones (so you can track/designate a room before it is active)."""
-    q = str(query).strip()
-    # readable first (also warms keys + names)
-    for r in s.readable_rooms():
-        if r["room_id"] == q:
-            return r["room_id"], r["name"]
-    # then every room known to chatListInfo
-    cand = []
-    for cid in s.rooms():
-        cand.append((str(cid), s.room_name(cid)))
-    for rid, name in cand:
-        if rid == q:
-            return rid, name
-    matches = [(rid, name) for rid, name in cand if q and q.lower() in name.lower()]
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        shown = "; ".join("%s (%s)" % (n, i) for i, n in matches[:8])
+    hits = any_matches(s, query)
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        shown = _room_names(hits)
         raise RuntimeError("Ambiguous room '%s'. Matches: %s" % (query, shown))
     raise RuntimeError("No room matches '%s'." % query)
 
 
-def _tracked_hits(query, account=""):
-    """Watchlisted rooms matching `query` across registered accounts (no
-    KakaoTalk needed). `account` narrows by account name. Returns
-    [(account_key, room_id, name)]."""
-    q = str(query).strip()
-    a = account.strip().lower()
+def _one_tracked(query, account="", stores=None):
+    stores = {} if stores is None else stores
     keys = _ACC.registered()
+    a = account.strip().lower()
     if a:
-        # exact account name first ("name" must not also pick "name(2)")
-        same = [k for k in keys if _ACC.label(k).lower() == a]
-        keys = same or [k for k in keys if a in _ACC.label(k).lower()]
-    exact, partial = [], []
-    for key in keys:
-        for rid, name in _ACC.store(key).watchlist().items():
-            if q == rid:
-                exact.append((key, rid, name))
-            elif q and q.lower() in name.lower():
-                partial.append((key, rid, name))
-    return exact or partial
-
-
-def _one_tracked(query, account=""):
-    hits = _tracked_hits(query, account)
-    if len(hits) == 1:
-        return hits[0]
+        # "name" must not also pick "name(2)".
+        labels = {k: _ACC.label(k).lower() for k in keys}
+        keys = ([k for k in labels if labels[k] == a] or
+                [k for k in labels if a in labels[k]])
+    hits = matches(query, ((rid, name, k) for k in keys
+                           for rid, name in _ACC.store(k, stores).watchlist().items()))
     if not hits:
         return None
-    shown = "; ".join("%s / %s (%s)" % (_ACC.label(k), n, r) for k, r, n in hits[:8])
+    if len(hits) == 1:
+        rid, name, key = hits[0]
+        return rid, name, key, _ACC.store(key, stores)
+    shown = "; ".join("%s / %s (%s)" % (_ACC.label(k), n, r) for r, n, k in hits[:8])
     raise RuntimeError("'%s' matches several tracked rooms; pass account= (and/or "
                        "a room_id). Matches: %s" % (query, shown))
-
-
-def _auto_capture_on():
-    """Is the scheduled task that records auto rooms installed and enabled?"""
-    from kakao.task import scheduled_capture_on
-    return scheduled_capture_on()
 
 
 @mcp.tool()
@@ -617,9 +547,9 @@ def track(room: str, auto: bool = True) -> dict:
     `room` is a room_id or name."""
     s = _get_session()
     rid, name = _resolve_any(s, room)
-    _store(s).track(rid, name, auto=auto)
+    _ACC.store(s.account).track(rid, name, auto=auto)
     return _with_setup({"room_id": rid, "name": name, "account": _ACC.label(s.account),
-                        "auto": bool(auto), "auto_capture_running": _auto_capture_on()})
+                        "auto": bool(auto), "auto_capture_running": scheduled_capture_on()})
 
 
 @mcp.tool()
@@ -629,8 +559,8 @@ def untrack(room: str, account: str = "") -> dict:
     hit = _one_tracked(room, account)
     if not hit:
         raise RuntimeError("'%s' is not in any registered account's watchlist." % room)
-    key, rid, name = hit
-    existed = _ACC.store(key).untrack(rid)
+    rid, name, key, st = hit
+    existed = st.untrack(rid)
     return {"room_id": rid, "name": name, "account": _ACC.label(key),
             "removed": existed}
 
@@ -643,16 +573,18 @@ def list_tracked() -> list:
     out = []
     for key in _ACC.registered():
         st = _ACC.store(key)
-        for rid, name in st.watchlist().items():
-            out.append({
-                "account": _ACC.label(key),
-                "room_id": rid,
-                "name": name,
-                "auto": st.is_auto(rid),
-                "save_attachments": st.room_info(rid).get("attachments"),
-                "logged": st.log_count(rid),
-                "last_captured": _fmt_time(st.last_sent_at(rid)),
-            })
+        label = _ACC.label(key)
+        for rid, info in st._rooms(counts=True).items():
+            if info.get("tracked"):
+                out.append({
+                    "account": label,
+                    "room_id": rid,
+                    "name": info["name"],
+                    "auto": bool(info.get("auto")),
+                    "save_attachments": info.get("attachments"),
+                    "logged": info["logged"],
+                    "last_captured": _fmt_time(int(info.get("last", 0))),
+                })
     return out
 
 
@@ -666,12 +598,10 @@ def sync(rooms: str = "") -> dict:
     are skipped and reported. Unregistered accounts are never captured.
     """
     s = _get_session()
-    st = _store(s)
+    st = _ACC.store(s.account)
     s.readable_rooms()  # one memory pass to warm keys
     if rooms.strip():
-        targets = []
-        for q in [x for x in rooms.replace(",", " ").split() if x]:
-            targets.append(_resolve_any(s, q))
+        targets = [_resolve_any(s, q) for q in split_rooms(rooms)]
     else:
         targets = list(st.watchlist().items())
     if not targets:
@@ -693,13 +623,12 @@ def sync(rooms: str = "") -> dict:
 
 
 def _parse_when(value):
-    """'' -> None; unix seconds, 'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM' -> unix."""
     v = str(value).strip()
     if not v:
         return None
     if v.isdigit():
         return int(v)
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+    for fmt in (TIME_FORMAT, "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             return int(datetime.datetime.strptime(v, fmt).timestamp())
         except ValueError:
@@ -728,19 +657,21 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
     Attachments show `saved: true` when a copy is kept (get it with
     download_attachment).
     """
-    hit = _one_tracked(room, account)
+    stores = {}
+    hit = _one_tracked(room, account, stores)
     newly, note = False, ""
-    if not hit:
+    if hit:
+        rid, name, key, st = hit
+    else:
         if account:
             raise RuntimeError("'%s' is not saved for an account named '%s'."
                                % (room, account))
         s = _get_session()                 # needs KakaoTalk + a registered account
         rid, name = _resolve_any(s, room)
-        _store(s).track(rid, name, auto=False)
+        key = s.account
+        st = _ACC.store(key, stores)
+        st.track(rid, name, auto=False)
         newly = True
-        hit = (s.account, rid, name)
-    key, rid, name = hit
-    st = _ACC.store(key)
     if not st.is_auto(rid) and engine.find_kakao_pid() is not None:
         try:
             s = _get_session()
@@ -750,24 +681,13 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
             note = ("Could not capture new messages now: %s Open the room once in "
                     "KakaoTalk (or wait for a message) and read again." % e)
     saved = _save_attachments(st, rid, limit=100)
-    kw, sd = keyword.strip().lower(), sender.strip().lower()
+    match = _filter(keyword, sender)
     t0, t1 = _parse_when(since), _parse_when(until)
-    match = None
-    if kw or sd:
-        def match(m):
-            if kw and kw not in (m.get("text") or "").lower():
-                return False
-            if sd and sd not in (m.get("author") or "").lower():
-                return False
-            return True
-    msgs = _decorate(st.read_log(rid, limit=max(1, min(int(limit), 1000)),
-                                 match=match, since=t0, until=t1), key)
-    out = {"room_id": rid, "name": name, "account": _ACC.label(key),
-           "last_captured": _fmt_time(st.last_sent_at(rid)),
-           "count": len(msgs), "messages": msgs}
+    msgs = st.read_log(rid, limit=max(1, min(int(limit), 1000)), match=match, since=t0, until=t1)
+    out = _response(rid, name, key, msgs, last_captured=_fmt_time(st.last_sent_at(rid)))
     out["auto"] = st.is_auto(rid)
     if not out["auto"]:
-        out["auto_capture_running"] = _auto_capture_on()
+        out["auto_capture_running"] = scheduled_capture_on()
     if newly:
         out["newly_saved"] = True
     if saved:

@@ -34,6 +34,10 @@ import time
 NAME = "kakaotalk"
 HOME = os.path.expanduser("~")
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from kakao import paths
+from kakao.task import TASK, scheduled_capture_on
 
 PY = sys.executable.replace("\\", "/")
 SERVER = os.path.join(HERE, "server.py").replace("\\", "/")
@@ -50,9 +54,7 @@ def _backup(path):
     return bak
 
 
-# --------------------------------------------------------------------------
 # JSON hosts (Claude, Antigravity)
-# --------------------------------------------------------------------------
 def _json_add(path, remove):
     if not os.path.isfile(path):
         return "%s: not found (skipped)" % path
@@ -73,9 +75,7 @@ def _json_add(path, remove):
     return "%s: %s" % (os.path.basename(path), "removed" if remove else "registered")
 
 
-# --------------------------------------------------------------------------
 # TOML host (Codex) — targeted block edit, no TOML library
-# --------------------------------------------------------------------------
 def _codex_block():
     return ('[mcp_servers.%s]\n'
             'command = "%s"\n'
@@ -128,9 +128,7 @@ def _codex_add(remove):
     return "config.toml: registered"
 
 
-# --------------------------------------------------------------------------
 # skill files
-# --------------------------------------------------------------------------
 SKILL_SRC = os.path.join(HERE, "skill", NAME, "SKILL.md")
 
 
@@ -178,12 +176,6 @@ def _skill(remove):
     return "\n".join(lines)
 
 
-# --------------------------------------------------------------------------
-# scheduled capture (Windows Task Scheduler)
-# --------------------------------------------------------------------------
-TASK = "KakaoTalkSync"  # same name as kakao/task.py
-
-
 def _sync_task(remove):
     import subprocess
     if remove:
@@ -194,7 +186,7 @@ def _sync_task(remove):
     if not os.path.isfile(pyw):
         pyw = sys.executable
     cli = os.path.join(HERE, "sync_cli.py")
-    log = os.path.join(_data_dir(), "sync.log")
+    log = os.path.join(paths.data_dir(), "sync.log")
     tr = '"%s" "%s" --quiet --log "%s"' % (pyw, cli, log)
     r = subprocess.run(["schtasks", "/create", "/tn", TASK, "/sc", "minute",
                         "/mo", "3", "/tr", tr, "/f"],
@@ -211,8 +203,6 @@ def _refresh_task():
     r = subprocess.run(["schtasks", "/query", "/tn", TASK], capture_output=True)
     if r.returncode != 0:
         return None
-    sys.path.insert(0, HERE)
-    from kakao.task import scheduled_capture_on
     was_on = scheduled_capture_on()
     msg = _sync_task(False)
     if not was_on:
@@ -222,13 +212,6 @@ def _refresh_task():
     return msg
 
 
-def _data_dir():
-    sys.path.insert(0, HERE)
-    from kakao import paths
-    return paths.data_dir()
-
-
-# --------------------------------------------------------------------------
 def _status():
     lines = []
     for label, path, kind in (("Claude", CLAUDE, "json"),
@@ -248,15 +231,13 @@ def _status():
 
 
 def _settings_first_run():
-    """First install, or update from an older version: write the default
-    settings, and bring saved logs into the current format (older versions'
-    files are imported, checked and set aside)."""
-    data = _data_dir()
+    """Opening stores imports and verifies legacy logs before setting them aside."""
+    data = paths.data_dir()
     from kakao.store import Accounts
     acc = Accounts(data)
     first = not acc.has_settings()
     acc.ensure_settings()
-    stores = acc.all_stores()          # opening a store imports/converts it
+    stores = acc.all_stores()
     out = "data   : %s\nsettings: %s (%s)" % (
         data, "created" if first else "kept",
         "logs encrypted" if acc.settings()["encrypt_logs"] else "logs plain text")
@@ -266,8 +247,7 @@ def _settings_first_run():
 
 
 def _doctor():
-    """Check the install end to end and print a fix for each problem, so an
-    AI assistant can diagnose without the user relaying error messages."""
+    """Print a fix for each installation problem."""
     bad = 0
 
     def line(ok, what, fix=""):
@@ -283,7 +263,6 @@ def _doctor():
             line(True, "package %s" % mod)
         except ImportError:
             line(False, "package %s" % mod, "python -m pip install -r requirements.txt")
-    # host registrations point at THIS folder?
     for label, path in (("Claude", CLAUDE), ("Antigravity", AGY)):
         if not os.path.isfile(path):
             continue
@@ -306,8 +285,6 @@ def _doctor():
         if os.path.isdir(os.path.dirname(root)):
             same = os.path.isfile(dest) and open(dest, "rb").read() == open(SKILL_SRC, "rb").read()
             line(same, "%s skill up to date" % label, "python install.py add")
-    # KakaoTalk and account
-    sys.path.insert(0, HERE)
     try:
         from kakao import engine
         from kakao.store import Accounts
@@ -317,15 +294,14 @@ def _doctor():
         line(ud is not None, "KakaoTalk user folder found", "log in to KakaoTalk once")
         if ud:
             key = os.path.basename(os.path.normpath(ud))
-            line(Accounts(_data_dir()).is_registered(key),
+            line(Accounts(paths.data_dir()).is_registered(key),
                  "logged-in account registered",
                  "only if it is the user's OWN account: after restart, call the "
                  "register_account tool")
     except Exception as e:
         line(False, "engine import", str(e))
     try:
-        from kakao import paths
-        acc = Accounts(_data_dir())
+        acc = Accounts(paths.data_dir())
         st = acc.settings()
         print("INFO data folder: %s" % acc.base)
         print("INFO logs: %s; attachments: %s" % (
@@ -354,7 +330,6 @@ def _doctor():
                  "key with the restore_key tool and its recovery file" % e)
     except Exception as e:
         line(False, "settings", str(e))
-    from kakao.task import scheduled_capture_on
     print("INFO scheduled capture (%s): %s" % (TASK, "on" if scheduled_capture_on() else
                                                "off (optional, only if the user asks: "
                                                "python install.py sync-on)"))

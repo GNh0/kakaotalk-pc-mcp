@@ -1,26 +1,5 @@
-"""Saved chats: one SQLite database per registered account.
-
-Only *registered* KakaoTalk accounts are read or saved, and every account has
-its own folder and database, so accounts never mix (even for a room both are
-in).
-
-Layout (under the data folder, see paths.py):
-    settings.json            plain; holds no chat data
-    key.dpapi                encryption key (Windows-protected), see vault.py
-    accounts.json | .enc     account registry (sealed when encrypting)
-    accounts/<random>/store.db          rooms, messages, attachment records
-    accounts/<random>/files/<xx>/<hex>  encrypted attachments (no names)
-    readable/<account>_<id>/<room>_<room id>/   plain mode only:
-        <YYYY-MM>.jsonl                 readable copy of the messages
-        attachments/<date>_<name>       the attachments themselves
-
-Encryption (settings "encrypt_logs", on by default) covers message bodies,
-room names and ids, account names and attachment names and contents. Left in
-clear: message times (for date ranges), counts and sizes. Every row carries
-its own format flag, so a store switching modes stays readable throughout;
-a room is always converted in one transaction, and an interrupted switch
-resumes the next time the store is opened.
-"""
+"""One store per account. Times, counts and sizes stay visible.
+Per-row formats keep interrupted encryption switches readable and resumable."""
 from __future__ import annotations
 
 import contextlib
@@ -43,6 +22,8 @@ DEFAULT_SETTINGS = {
     "attachment_types": ["image", "file"],
     "max_attachment_mb": 25,
 }
+TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+FILE_TIME = "%Y-%m-%d_%H%M"
 KINDS = ("image", "video", "file")
 LEGACY_KEEP_DAYS = 14
 PLAIN, ENC = 0, 1
@@ -68,7 +49,6 @@ CREATE TABLE IF NOT EXISTS quarantine(
 """
 
 
-# -- small file helpers ------------------------------------------------------
 
 def _load_json(path, default):
     for attempt in range(5):
@@ -151,13 +131,33 @@ def _urls(att):
     return [u for u in att.get("urls") or [] if u]
 
 
-def _expected(att, n):
-    """(sha1, size) KakaoTalk declared for attachment n, if any."""
+def _checksum(att, n):
     if att.get("kind") == "images":
-        sha = (att.get("sha1s") or [None] * (n + 1))
-        siz = (att.get("sizes") or [None] * (n + 1))
-        return (sha[n] if n < len(sha) else None), (siz[n] if n < len(siz) else None)
-    return att.get("sha1"), att.get("size")
+        hashes = att.get("sha1s")
+        return hashes[n] if hashes else None
+    return att.get("sha1")
+
+
+def _expected(att, n):
+    if att.get("kind") != "images":
+        return _checksum(att, n), att.get("size")
+    sizes = att.get("sizes") or []
+    hashes = att.get("sha1s") or []
+    return (_checksum(att, n) if n < len(hashes) else None,
+            sizes[n] if n < len(sizes) else None)
+
+
+def _nice_name(meta, n, stamp=None):
+    if meta.get("kind") == "file" and meta.get("name"):
+        return safe_name(meta["name"], 120)
+    # Live multi-photo downloads number even the first photo.
+    suffix = "_%d" % (n + 1) if n is not None and (stamp or n) else ""
+    label = {"image": "사진", "video": "동영상"}.get(_kind(meta), "첨부")
+    return "%s_%s%s%s" % (stamp or _stamp(meta), label, suffix, meta.get("ext", ""))
+
+
+def _stamp(meta):
+    return time.strftime(FILE_TIME, time.localtime(int(meta.get("sent_at") or 0)))
 
 
 def _ext(att, data_head):
@@ -177,11 +177,8 @@ def _ext(att, data_head):
     return ".bin"
 
 
-# -- accounts ----------------------------------------------------------------
 
 class Accounts:
-    """Registry of KakaoTalk accounts seen on this PC, plus shared settings."""
-
     def __init__(self, base_dir):
         self.base = base_dir
         os.makedirs(base_dir, exist_ok=True)
@@ -191,7 +188,6 @@ class Accounts:
         self._sealed = os.path.join(base_dir, "accounts.enc")
         self._lock = os.path.join(base_dir, "accounts.lock")
 
-    # -- settings -----------------------------------------------------------
     def settings(self):
         out = dict(DEFAULT_SETTINGS)
         out.update({k: v for k, v in _load_json(self._set, {}).items() if k in out})
@@ -209,13 +205,10 @@ class Accounts:
                 self._write_registry(self._read_registry())
 
     def ensure_settings(self):
-        """First run: write the defaults and make the key (only if no data
-        could need an older one)."""
         if not self.has_settings():
             self.set_settings(**self.settings())
         self.key_ready()
 
-    # -- key ----------------------------------------------------------------
     def _has_encrypted_data(self):
         if os.path.exists(self._sealed):
             return True
@@ -224,8 +217,7 @@ class Accounts:
             os.path.exists(os.path.join(root, d, "store.db")) for d in os.listdir(root))
 
     def key_ready(self):
-        """Load the key; create it only when nothing saved could need an
-        older key (a fresh install). Raises KeyMissing otherwise."""
+        """Never generate a replacement key for existing chats."""
         if self.vault.exists():
             return self.vault.load()
         if self._has_encrypted_data():
@@ -235,7 +227,6 @@ class Accounts:
                 "open them." % self.vault.key_path)
         return self.vault.create()
 
-    # -- registry -----------------------------------------------------------
     def _read_registry(self):
         if os.path.exists(self._sealed):
             self.key_ready()
@@ -266,7 +257,6 @@ class Accounts:
             self._write_registry(acc)
 
     def note(self, key, name):
-        """Remember an account's profile nickname (kept current)."""
         if not key or not name:
             return
         acc = self._all()
@@ -276,6 +266,14 @@ class Accounts:
     def is_registered(self, key):
         return bool(self._all().get(key, {}).get("registered"))
 
+    def check_session(self, session, refresh=False):
+        # Never read profiles of unregistered accounts.
+        if not self.is_registered(session.account):
+            return False
+        if refresh or not session._own_name:
+            self.note(session.account, session.own_name())
+        return True
+
     def set_registered(self, key, on=True):
         self._update(key, registered=bool(on))
 
@@ -283,11 +281,13 @@ class Accounts:
         return [k for k, e in self._all().items() if e.get("registered")]
 
     def label(self, key):
-        """Display name: the user's label, else the profile nickname; accounts
-        sharing a name get "(2)", "(3)" in the order first seen."""
+        return self._label(key, self._all() if key else {})
+
+    @staticmethod
+    def _label(key, acc):
+        """Number duplicate labels in first-seen order."""
         if not key:
             return "(계정 미상)"
-        acc = self._all()
 
         def base(k):
             e = acc.get(k, {})
@@ -302,10 +302,9 @@ class Accounts:
     def set_label(self, key, label):
         self._update(key, label=label)
 
-    def _dir(self, key):
-        """The account's folder: a random name kept in the registry. An
-        older version's folder (named after the KakaoTalk user folder) is
-        renamed once."""
+    def _any_store(self, key):
+        """Move legacy named folders to random names once."""
+        self.key_ready()
         acc = self._all()
         d = acc.get(key, {}).get("dir")
         root = os.path.join(self.base, "accounts")
@@ -316,53 +315,48 @@ class Accounts:
             if os.path.isdir(old):
                 os.rename(old, os.path.join(root, d))
             self._update(key, dir=d)
-        return os.path.join(root, d)
+        folder = os.path.join(root, d)
+        readable = self._readable_dir(self._label(key, acc), folder)
+        return Store(folder, self.vault, self.settings, readable=readable)
 
-    def _readable_dir(self, key, d):
-        """Plain-mode folder of an account: '<name>_<id>', found by its id so
-        a renamed account keeps its folder."""
+    def _readable_dir(self, label, d):
+        """Find by ID suffix so account renames keep the same folder."""
         root = os.path.join(self.base, "readable")
         suffix = "_" + os.path.basename(d)[:8]
         if os.path.isdir(root):
             for name in os.listdir(root):
                 if name.endswith(suffix):
                     return os.path.join(root, name)
-        return os.path.join(root, safe_name(self.label(key), 30) + suffix)
+        return os.path.join(root, safe_name(label, 30) + suffix)
 
-    def _any_store(self, key):
-        self.key_ready()
-        d = self._dir(key)
-        return Store(d, self.vault, self.settings, readable=self._readable_dir(key, d))
-
-    def store(self, key):
-        """The account's own store. Refuses unregistered accounts."""
+    def store(self, key, cache=None):
         if not self.is_registered(key):
             raise PermissionError(
                 "KakaoTalk account '%s' is not registered; it is not read or logged."
                 % self.label(key))
-        return self._any_store(key)
+        if cache is None:
+            return self._any_store(key)
+        if key not in cache:
+            cache[key] = self._any_store(key)
+        return cache[key]
 
     def all_stores(self):
-        return [(k, self._any_store(k)) for k in self._all() if self._all()[k].get("dir")
+        return [(k, self._any_store(k)) for k, e in self._all().items() if e.get("dir")
                 or os.path.isdir(os.path.join(self.base, "accounts", k))]
 
-    def set_encryption(self, on):
-        """Switch encryption; every account store converts (and resumes by
-        itself if interrupted). Returns the rooms converted."""
+    def set_encryption(self, on, cache=None):
         self.set_settings(encrypt_logs=bool(on))
-        return sum(st.converted + st.converge() for _k, st in self.all_stores())
+        stores = self.all_stores()
+        if cache is not None:
+            cache.update(stores)
+        # Store construction already converged unless the setting changed concurrently.
+        total = sum(st.converted for _, st in stores)
+        if stores and self.settings()["encrypt_logs"] != bool(on):
+            total += sum(st.converge() for _, st in stores)
+        return total
 
-    def label_message(self, m, key):
-        out = dict(m)
-        out["account"] = self.label(key)
-        return out
-
-
-# -- one account's store -------------------------------------------------------
 
 class Store:
-    """One account's rooms, messages and attachments."""
-
     def __init__(self, base_dir, vault, settings, readable=None):
         self.base = base_dir
         self.vault = vault
@@ -377,7 +371,6 @@ class Store:
         self.import_legacy()
         self.converted = self.converge()     # resumes an interrupted switch
 
-    # -- database -----------------------------------------------------------
     def _connect(self):
         con = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
         con.execute("PRAGMA busy_timeout=30000")
@@ -421,10 +414,7 @@ class Store:
     def _target(self):
         return ENC if self._settings().get("encrypt_logs") else PLAIN
 
-    # -- packing ------------------------------------------------------------
     def _pack(self, obj, fmt, aad):
-        """Plain rows stay JSON text; encrypted rows are compressed first
-        (chat text shrinks to about a quarter)."""
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         return self.vault.seal(zlib.compress(data, 6), aad) if fmt == ENC else data
 
@@ -442,9 +432,7 @@ class Store:
     def _aad(kind, *parts):
         return ("%s|%s" % (kind, "|".join(str(p) for p in parts))).encode()
 
-    # -- rooms --------------------------------------------------------------
     def _room(self, con, room_id):
-        """(id, fmt, info) of a room, or None."""
         for fmt in (ENC, PLAIN):
             r = con.execute("SELECT id, fmt, info FROM rooms WHERE rkey=?",
                             (self._rkey(room_id, fmt),)).fetchone()
@@ -470,28 +458,32 @@ class Store:
                     (self._pack(info, fmt, self._aad("room", rid)), rid))
         return rid, fmt, info
 
-    def _rooms(self):
+    def _rooms(self, counts=False):
         with self._db() as con:
             out = {}
+            if counts:
+                totals = dict(con.execute("SELECT room, COUNT(*) FROM messages GROUP BY room"))
             for rid, fmt, blob in con.execute("SELECT id, fmt, info FROM rooms"):
                 info = self._unpack(blob, fmt, self._aad("room", rid))
+                if counts:
+                    info["logged"] = totals.get(rid, 0)
                 out[info["room_id"]] = info
             return out
 
-    def watchlist(self):
-        """Saved rooms: {room_id: name}."""
-        return {k: v["name"] for k, v in self._rooms().items() if v.get("tracked")}
+    def watchlist(self, auto=False):
+        return {k: v["name"] for k, v in self._rooms().items()
+                if v.get("tracked") and (not auto or v.get("auto"))}
 
     def auto_rooms(self):
-        """Rooms the user asked to record continuously: {room_id: name}."""
-        return {k: v["name"] for k, v in self._rooms().items()
-                if v.get("tracked") and v.get("auto")}
+        return self.watchlist(auto=True)
 
     def is_auto(self, room_id):
-        return bool(self._rooms().get(str(room_id), {}).get("auto"))
+        return bool((self.room_info(room_id) or {}).get("auto"))
 
     def room_info(self, room_id):
-        return self._rooms().get(str(room_id))
+        with self._db() as con:
+            room = self._room(con, str(room_id))
+            return room[2] if room else None
 
     def track(self, room_id, name="", auto=True):
         with self._db(write=True) as con:
@@ -502,7 +494,7 @@ class Store:
             self._rename_readable(room_id, name)
 
     def untrack(self, room_id):
-        """Remove from the saved list; its messages are kept."""
+        """Untracking keeps messages."""
         with self._db(write=True) as con:
             cur = self._room(con, room_id)
             if not cur or not cur[2].get("tracked"):
@@ -516,10 +508,9 @@ class Store:
             self._put_room(con, room_id, attachments=value)
 
     def last_sent_at(self, room_id):
-        info = self._rooms().get(str(room_id))
+        info = self.room_info(room_id)
         return int(info.get("last", 0)) if info else 0
 
-    # -- capture ------------------------------------------------------------
     def _write_batch(self, room_id, batch):
         """Insert messages not saved yet; returns the new ones."""
         if not batch:
@@ -544,13 +535,7 @@ class Store:
         return fresh
 
     def capture(self, room_id, fetch, page=1000):
-        """Save everything newer than the last capture.
-
-        `fetch(since, limit, oldest_first)` returns messages oldest-first.
-        The first capture of a room starts from its latest `page` messages;
-        after that every message since the last capture is taken page by
-        page, so a long gap loses nothing. Reading KakaoTalk happens outside
-        any database transaction. Returns the messages newly saved."""
+        """Fetch outside transactions: latest page first, then page forward with overlap."""
         last = self.last_sent_at(room_id)
         if not last:
             written = self._write_batch(room_id, fetch(None, page, False))
@@ -566,8 +551,7 @@ class Store:
             self.mirror(room_id)
         return written
 
-    # -- reading ------------------------------------------------------------
-    def _iter_messages(self, con, rid, since=None, until=None, newest_first=True):
+    def _iter_messages(self, con, rid, since, until):
         q = "SELECT mkey, fmt, body FROM messages WHERE room=?"
         args = [rid]
         if since is not None:
@@ -576,7 +560,7 @@ class Store:
         if until is not None:
             q += " AND sent_at<?"
             args.append(int(until))
-        q += " ORDER BY sent_at %s, rowid %s" % (("DESC",) * 2 if newest_first else ("ASC",) * 2)
+        q += " ORDER BY sent_at DESC, rowid DESC"
         for mkey, fmt, body in con.execute(q, args):
             try:
                 yield mkey, self._unpack(body, fmt, self._aad("msg", rid, mkey))
@@ -584,8 +568,7 @@ class Store:
                 continue                     # damaged row: skip, never stop reading
 
     def read_log(self, room_id, limit=50, match=None, since=None, until=None):
-        """The newest `limit` saved messages (oldest first), optionally only
-        those where match(message) is true and within [since, until)."""
+        """Filter newest first in [since, until), return in chronological order."""
         limit = int(limit)
         with self._db() as con:
             room = self._room(con, room_id)
@@ -595,19 +578,18 @@ class Store:
             out = []
             for mkey, m in self._iter_messages(con, rid, since, until):
                 if match is None or match(m):
-                    m["_mkey"] = mkey
+                    m.pop("_mkey", None)
+                    att = m.get("attachment")
+                    if att:
+                        n = len(_urls(att)) or 1
+                        saved = con.execute(
+                            "SELECT COUNT(*) FROM attachments WHERE room=? AND mkey=? "
+                            "AND state='saved' AND n>=0 AND n<?", (rid, mkey, n))
+                        att["saved"] = saved.fetchone()[0] == n
                     out.append(m)
                     if len(out) >= limit:
                         break
-            states = {(k, n): s for k, n, s in con.execute(
-                "SELECT mkey, n, state FROM attachments WHERE room=?", (rid,))}
         out.reverse()
-        for m in out:
-            mkey = m.pop("_mkey")
-            if m.get("attachment"):
-                n = len(_urls(m["attachment"])) or 1
-                m["attachment"]["saved"] = all(states.get((mkey, i)) == "saved"
-                                               for i in range(n))
         return out
 
     def log_count(self, room_id):
@@ -628,7 +610,6 @@ class Store:
                             (room[0], mkey)).fetchone()
             return self._unpack(r[1], r[0], self._aad("msg", room[0], mkey)) if r else None
 
-    # -- attachments --------------------------------------------------------
     def _policy(self, info):
         """(types allowed, max bytes) for a room, or None when not saving."""
         s = self._settings()
@@ -665,14 +646,7 @@ class Store:
         return os.path.join(self._room_dir(room_id, name), rel)
 
     def fetch_attachments(self, room_id, get, limit=0):
-        """Save copies of logged attachments not saved yet (their links
-        expire within days, so this runs right after each capture).
-
-        `get(url, dest_path, max_bytes)` streams the download into dest_path
-        and returns (size, sha1_hex); it raises on HTTP errors (with `.code`)
-        and ValueError when larger than max_bytes. Each download is checked
-        against the size and SHA-1 KakaoTalk declared for it. Newest first;
-        `limit` caps how many messages one call handles."""
+        """Newest first, limited by message, not file. Verify size and SHA-1 before saving."""
         counts = {"saved": 0, "skipped": 0, "gone": 0, "failed": 0}
         with self._db() as con:
             room = self._room(con, room_id)
@@ -684,7 +658,7 @@ class Store:
                 return counts
             done = {(k, n): (s, t) for k, n, s, t in con.execute(
                 "SELECT mkey, n, state, tries FROM attachments WHERE room=?", (rid,))}
-            todo = []
+            todo, pending = [], set()
             q = con.execute("SELECT mkey, fmt, body FROM messages WHERE room=? AND "
                             "has_att=1 ORDER BY sent_at DESC", (rid,))
             for mkey, fmt, body in q:
@@ -698,13 +672,15 @@ class Store:
                     if st and (st[0] in ("saved", "gone", "skipped") or st[1] >= 3):
                         continue
                     todo.append((mkey, n, url, att, m))
-                if limit and len({t[0] for t in todo}) >= int(limit):
+                    if limit:
+                        pending.add(mkey)
+                if limit and len(pending) >= int(limit):
                     break
         types, max_bytes = policy
         for mkey, n, url, att, m in todo:
             kind = _kind(att)
             sha, size = _expected(att, n)
-            year = int(time.strftime("%Y", time.localtime(int(m.get("sent_at") or 0))))
+            year = time.localtime(int(m.get("sent_at") or 0)).tm_year
             meta = {"kind": kind, "name": att.get("name"), "sha1": sha,
                     "sent_at": m.get("sent_at"), "log_id": m.get("log_id")}
             if kind not in types:
@@ -735,24 +711,33 @@ class Store:
                 state = "gone" if gone else "skipped" if too_big else "failed"
                 self._record(room_id, mkey, n, state, meta,
                              reason=("HTTP %s" % code) if code else str(ex)[:120])
-                counts["gone" if gone else "skipped" if too_big else "failed"] += 1
+                counts[state] += 1
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)
         return counts
 
-    def _nice_name(self, meta, n):
-        t = time.strftime("%Y-%m-%d_%H%M", time.localtime(int(meta.get("sent_at") or 0)))
-        if meta.get("kind") == "file" and meta.get("name"):
-            return "%s_%s" % (t, safe_name(meta["name"], 120))
-        label = {"image": "사진", "video": "동영상"}.get(meta.get("kind"), "첨부")
-        return "%s_%s%s%s" % (t, label, "_%d" % (n + 1) if n else "", meta.get("ext", ""))
+    def _place(self, src, fmt, rid, info, meta, n):
+        if fmt == ENC:
+            name = os.urandom(16).hex()
+            rel = os.path.join("files", name[:2], name)
+            dest = os.path.join(self.base, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            self.vault.seal_file(src, dest, self._aad("file", rid, meta.get("log_id"), n))
+        else:
+            folder = os.path.join(self._room_dir(info["room_id"], info["name"]), "attachments")
+            os.makedirs(folder, exist_ok=True)
+            name = _nice_name(meta, n)
+            if meta.get("kind") == "file" and meta.get("name"):
+                name = "%s_%s" % (_stamp(meta), name)
+            dest = _unique(os.path.join(folder, name))
+            shutil.copyfile(src, dest)
+            rel = os.path.join("attachments", os.path.basename(dest))
+        return dest, rel
 
     def _record(self, room_id, mkey, n, state, meta, size=0, year=0, reason="",
                 src=None):
-        """Write one attachment record; with `src`, also store the file.
-        The file is placed inside the same write transaction, so a mode
-        switch can never leave it in the wrong form."""
+        """Place files inside the write transaction so mode switches cannot race."""
         placed = None
         try:
             with self._db(write=True) as con:
@@ -763,20 +748,8 @@ class Store:
                 meta = dict(meta, reason=reason) if reason else meta
                 path = file_fmt = None
                 if src:
-                    if fmt == ENC:
-                        name = os.urandom(16).hex()
-                        rel = os.path.join("files", name[:2], name)
-                        dest = os.path.join(self.base, rel)
-                        os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        self.vault.seal_file(src, dest, self._aad("file", rid, meta.get("log_id"), n))
-                    else:
-                        folder = os.path.join(self._room_dir(room_id, info["name"]),
-                                              "attachments")
-                        os.makedirs(folder, exist_ok=True)
-                        dest = _unique(os.path.join(folder, self._nice_name(meta, n)))
-                        shutil.copyfile(src, dest)
-                        rel = os.path.join("attachments", os.path.basename(dest))
-                    placed, path, file_fmt = dest, rel, fmt
+                    placed, path = self._place(src, fmt, rid, info, meta, n)
+                    file_fmt = fmt
                 con.execute(
                     "INSERT OR REPLACE INTO attachments(room, mkey, n, state, tries, size,"
                     " kind, year, fmt, info, file_fmt, path) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -789,8 +762,7 @@ class Store:
             raise
 
     def export_attachment(self, room_id, message, dest_dir):
-        """Copy a message's saved attachments (decrypted, checked against
-        their SHA-1) into dest_dir under readable names. [] if none saved."""
+        """Export only verified saved copies."""
         out = []
         with self._db() as con:
             room = self._room(con, room_id)
@@ -805,8 +777,7 @@ class Store:
         for n, ifmt, blob, file_fmt, rel in rows:
             meta = self._unpack(blob, ifmt, self._aad("att", rid, mkey, n))
             src = self._att_path(file_fmt, rel, room_id, info["name"])
-            nice = (safe_name(meta["name"], 120) if meta.get("kind") == "file" and meta.get("name")
-                    else self._nice_name(meta, n))
+            nice = _nice_name(meta, n)
             dest = _unique(os.path.join(dest_dir, nice))
             tmp = dest + ".part"
             h = hashlib.sha1()
@@ -828,10 +799,8 @@ class Store:
             out.append(dest)
         return out
 
-    # -- plain-mode readable copy ---------------------------------------------
     def mirror(self, room_id):
-        """Plain mode: append new messages to <room>/<YYYY-MM>.jsonl. Never
-        fails a capture; a missed write is caught up next time."""
+        """Mirror failures must not abort capture; retry from the watermark."""
         if self._target() != PLAIN:
             return 0
         try:
@@ -859,11 +828,8 @@ class Store:
         except Exception:
             return 0
 
-    # -- encryption switch ------------------------------------------------------
     def converge(self):
-        """Bring every room (and its attachment files) to the current
-        setting. Each room's rows convert in one transaction; files follow
-        one by one. Safe to interrupt and re-run. Returns rooms converted."""
+        """Resume one transaction per room, then one file at a time."""
         target = self._target()
         changed = 0
         with self._db() as con:
@@ -964,33 +930,18 @@ class Store:
                     os.remove(tmp)
 
     def _record_move(self, rid, mkey, n, room_id, meta, src, target):
-        """Place converted file `src` and point the record at it."""
         with self._db(write=True) as con:
             row = con.execute("SELECT file_fmt FROM attachments WHERE room=? AND mkey=? "
                               "AND n=?", (rid, mkey, n)).fetchone()
             if not row or row[0] == target:
                 return False
             info = self._room(con, room_id)[2]
-            if target == ENC:
-                name = os.urandom(16).hex()
-                rel = os.path.join("files", name[:2], name)
-                dest = os.path.join(self.base, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                self.vault.seal_file(src, dest, self._aad("file", rid, meta.get("log_id"), n))
-            else:
-                folder = os.path.join(self._room_dir(room_id, info["name"]), "attachments")
-                os.makedirs(folder, exist_ok=True)
-                dest = _unique(os.path.join(folder, self._nice_name(meta, n)))
-                shutil.copyfile(src, dest)
-                rel = os.path.join("attachments", os.path.basename(dest))
+            _, rel = self._place(src, target, rid, info, meta, n)
             con.execute("UPDATE attachments SET file_fmt=?, path=? WHERE room=? AND "
                         "mkey=? AND n=?", (target, rel, rid, mkey, n))
         return True
 
-    # -- usage ----------------------------------------------------------------
     def usage(self):
-        """Disk use: database, attachments by kind and year, per room."""
-        rooms = self._rooms()
         with self._db() as con:
             by_room = {}
             for rid, cnt in con.execute("SELECT room, COUNT(*) FROM messages GROUP BY room"):
@@ -1027,10 +978,9 @@ class Store:
                 "attachments_by_kind_year": kinds,
                 "attachments_skipped": skipped,
                 "rooms": {names.get(k, str(k)): v for k, v in by_room.items()},
-                "saved_rooms": len(rooms)}
+                "saved_rooms": len(names)}
 
     def compact(self, pages=2000):
-        """Give back free database pages a little at a time."""
         con = self._connect()
         try:
             con.execute("PRAGMA incremental_vacuum(%d)" % int(pages))
@@ -1038,13 +988,8 @@ class Store:
         finally:
             con.close()
 
-    # -- older versions ---------------------------------------------------------
     def import_legacy(self, src_dir=None):
-        """Import files written by older versions (logs/<room>.jsonl,
-        watchlist.json, state.json) from this account folder or `src_dir`.
-        Idempotent; lines that cannot be read go to `quarantine`; each room
-        is verified before its file is moved to legacy-<date>/ (deleted after
-        LEGACY_KEEP_DAYS). Returns messages imported."""
+        """Verify each room before archiving legacy files. Quarantine unreadable lines."""
         src = src_dir or self.base
         logs = os.path.join(src, "logs")
         wl_path, st_path = os.path.join(src, "watchlist.json"), os.path.join(src, "state.json")

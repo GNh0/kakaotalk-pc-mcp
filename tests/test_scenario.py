@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from offline import FILE, KEYS, PAGE, RESERVE, START, chat_image, chat_rows, edb, offline, user
+from offline import FILE, KEYS, PAGE, RESERVE, START, URL, chat_image, chat_rows, edb, offline, user
 from snapshot import normalize, scenario, tool_list
 
 
@@ -21,8 +21,16 @@ def test_all_tools_against_snapshot():
         tools = runner.run(tool_list(env.server))
         calls = scenario(env)
         assert {v["tool"] for v in calls.values()} == {t["name"] for t in tools["tools"]}
-        if env.compat:  # v1 and v2 emit different schema annotations
+        if "resultType" in tools:
             assert tools == expected["tools/list"]
+        else:
+            # SDK 1 adds display titles absent in SDK 2.
+            for tool in tools["tools"]:
+                schema = tool["inputSchema"]
+                schema.pop("title")
+                for prop in schema["properties"].values():
+                    prop.pop("title")
+            assert tools["tools"] == expected["tools/list"]["tools"]
         assert normalize(calls, env.root) == expected["calls"]
         for step in ("live", "plain_copy", "copy"):
             path, = calls[step]["result"]["paths"]
@@ -33,8 +41,6 @@ def test_all_tools_against_snapshot():
 
 
 def test_native_import(env):
-    if env.compat:
-        pytest.xfail("server.py imports FastMCP, which mcp 2.x removed")
     assert sys.modules["server"] is env.server
 
 
@@ -42,6 +48,38 @@ def test_native_import(env):
 def test_default_profile_label(env):
     user(env)
     assert env.server.register_account()["account"] == "루미"
+
+
+def test_store_reuse_and_labels(env, store):
+    from unittest.mock import Mock
+
+    user(env)
+    env.mp.setattr(env.acc, "_any_store", Mock(wraps=env.acc._any_store))
+    env.mp.setattr(env.acc, "label", Mock(wraps=env.acc.label))
+    for query in ("Lab", "101"):
+        env.acc._any_store.reset_mock()
+        env.acc.label.reset_mock()
+        response = env.server.read_log(query)
+        assert [m["account"] for m in response["messages"]] == [response["account"]] * 4
+        env.acc._any_store.assert_called_once_with("orbit-a")
+        env.acc.label.assert_called_once_with("orbit-a")
+
+
+def test_multi_photo_names(env, store):
+    user(env)
+    s = env.server._get_session()
+    m = dict(log_id=6, sent_at=START, attachment={"kind": "images", "urls": [URL, URL]})
+    env.mp.setattr(s, "messages", lambda *a, **kw: [m])
+    live = env.server.download_attachment("101", 6, str(env.root))["paths"]
+    assert [Path(p).name for p in live] == ["2024-04-15_1000_사진_1.bin", "2024-04-15_1000_사진_2.bin"]
+    store.track("101")
+    store.set_room_attachments("101", True)
+    store.capture("101", lambda *_: [m])
+    assert not store.read_log("101")[0]["attachment"]["saved"]
+    assert store.fetch_attachments("101", env.engine.fetch_to_file, limit=1)["saved"] == 2
+    assert store.read_log("101")[0]["attachment"]["saved"]
+    saved = env.server.download_attachment("101", 6, str(env.root))["paths"]
+    assert [Path(p).name for p in saved] == ["2024-04-15_1000_사진.bin", "2024-04-15_1000_사진_2 (2).bin"]
 
 
 def test_encrypted_pages_and_wal(env):

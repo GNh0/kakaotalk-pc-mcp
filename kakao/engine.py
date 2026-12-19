@@ -1,18 +1,4 @@
-"""KakaoTalk (Windows) local chat decryption engine.
-
-Self-contained. Everything that touches ciphertext lives here:
-  - locate the running KakaoTalk process and the active user data dir
-  - pull per-room SQLCipher keys (DEK) straight out of process memory
-  - decrypt a *.edb (SQLCipher 4, v2) including its -wal, in memory only
-  - resolve userId -> name (TalkUserDB) and chatId -> room title (chatListInfo)
-
-Callers (the MCP server, the watcher) only ever get plaintext back; no other
-tool or agent needs to know anything about the encryption.
-
-Target: KakaoTalk for Windows v26.x (per-room SQLCipher 4, "v2" scheme).
-Plaintext is never written to disk: decrypted DBs are opened via
-sqlite3 deserialize into an in-memory connection.
-"""
+"""KakaoTalk for Windows v26.x. Decrypted databases stay in memory, never on disk."""
 from __future__ import annotations
 
 import collections
@@ -39,9 +25,7 @@ ENTROPY_MIN = 26       # distinct bytes in a 32-byte window (real DEKs observed 
 #   max/min/leaf payload fractions (40 20 20).
 
 
-# --------------------------------------------------------------------------
 # process / path discovery
-# --------------------------------------------------------------------------
 _k32 = ctypes.windll.kernel32
 
 
@@ -89,9 +73,7 @@ def find_user_dir():
     return best
 
 
-# --------------------------------------------------------------------------
 # process memory reader
-# --------------------------------------------------------------------------
 class _MBI(ctypes.Structure):
     _fields_ = [
         ("BaseAddress", ctypes.c_void_p),
@@ -137,9 +119,7 @@ def _read_private_rw(pid):
         _k32.CloseHandle(h)
 
 
-# --------------------------------------------------------------------------
 # key scanner
-# --------------------------------------------------------------------------
 class KeyScanner:
     """Reads KakaoTalk memory once, then resolves per-file DEKs cheaply.
 
@@ -213,9 +193,7 @@ class KeyScanner:
         return r.get("_")
 
 
-# --------------------------------------------------------------------------
 # SQLCipher v2 page decryption (main + WAL), in memory
-# --------------------------------------------------------------------------
 def _dec_page(key, pg, pgno):
     iv = pg[PAGE - RESERVE:PAGE - RESERVE + IV_LEN]
     start = 16 if pgno == 1 else 0
@@ -280,9 +258,7 @@ def open_decrypted(edb_path, key):
             pass
 
 
-# --------------------------------------------------------------------------
 # text / name helpers
-# --------------------------------------------------------------------------
 def to_text(v):
     if isinstance(v, str):
         return v
@@ -296,16 +272,15 @@ def to_text(v):
     return "" if v is None else str(v)
 
 
-# --------------------------------------------------------------------------
-# high-level session (caches the memory scan + resolved keys for a run)
-# --------------------------------------------------------------------------
-class KakaoSession:
-    """One working session against the live KakaoTalk install.
+def current_session(pid, previous):
+    user_dir = find_user_dir()
+    if previous and previous.pid == pid and previous.user_dir == user_dir:
+        return previous
+    return KakaoSession(pid, user_dir=user_dir)
 
-    Holds a key cache for the process lifetime (keys do not change while
-    KakaoTalk stays logged in), so the first lookup pays the memory scan and
-    later ones are cheap.
-    """
+
+class KakaoSession:
+    """Keys stay valid until the process or logged-in account changes."""
 
     def __init__(self, pid=None, user_dir=None):
         self.pid = pid or find_kakao_pid()
@@ -325,7 +300,6 @@ class KakaoSession:
         self._own_id = None      # this account's own userId (derived)
         self._own_name = None    # this account's profile nickname
 
-    # -- key management ----------------------------------------------------
     def scanner(self, refresh=False):
         if self._scanner is None or refresh:
             self._scan_at = time.time()
@@ -333,9 +307,7 @@ class KakaoSession:
         return self._scanner
 
     def _unknown_room_active_since_scan(self, files):
-        """True if a room whose key we don't have was written after the last
-        memory scan (a message arrived / it was opened), i.e. its key has
-        probably become resident and a re-scan would find it."""
+        """New activity can make an unreadable room readable."""
         if self._scanner is None or time.time() - self._scan_at < 30:
             return False      # at most one automatic re-scan per 30 s
         for rid, path in files.items():
@@ -353,12 +325,7 @@ class KakaoSession:
         return os.path.join(self.chat_dir, "chatLogs_%s.edb" % rid)
 
     def resolve_keys(self, names, refresh=False):
-        """names: {logical_name: edb_path}. Fills cache, returns subset found now.
-
-        Builds the memory scan once per session and reuses it; pass
-        refresh=True to re-read memory (e.g. after new activity) so keys that
-        only just became resident can be picked up.
-        """
+        """Reuse the session scan unless new activity requires a refresh."""
         need = {n: p for n, p in names.items() if n not in self._keys}
         if need:
             got = self.scanner(refresh=refresh).find_keys(need)
@@ -370,7 +337,6 @@ class KakaoSession:
             self.resolve_keys({name: path}, refresh=refresh)
         return self._keys.get(name)
 
-    # -- system DBs --------------------------------------------------------
     def names(self):
         if self._names is not None:
             return self._names
@@ -419,11 +385,7 @@ class KakaoSession:
         return self._rooms
 
     def own_user_id(self):
-        """Derive this logged-in account's own userId (so own messages can be
-        labelled "나" instead of "(알 수 없음)"; the account is not in the
-        friend DB). Robust: in every 1:1 room the member that is not the direct
-        partner is me; fall back to the id present in the most rooms. Returns 0
-        if it cannot be determined (e.g. room DB not readable yet)."""
+        """The account is absent from friends. Infer it from 1:1 partners, then frequency."""
         if self._own_id is not None:
             return self._own_id
         self._own_id = 0
@@ -449,9 +411,7 @@ class KakaoSession:
         return self._own_id
 
     def own_name(self):
-        """This account's own profile nickname (TalkUserDB.Profile; the
-        talkUser row for the account itself has an empty nickName). Returns
-        None if it cannot be read yet."""
+        """Use Profile: our own talkUser nickname is empty."""
         if self._own_name:
             return self._own_name
         own = self.own_user_id()
@@ -470,7 +430,6 @@ class KakaoSession:
         return self._own_name
 
     def room_name(self, rid):
-        """Best-effort human name for a room id."""
         try:
             cid = int(rid)
         except (TypeError, ValueError):
@@ -489,7 +448,6 @@ class KakaoSession:
             return label + (" 외 %d명" % (len(mem) - 4) if len(mem) > 4 else "")
         return str(rid)
 
-    # -- rooms currently readable -----------------------------------------
     def list_chatlog_files(self):
         out = {}
         for f in glob.glob(os.path.join(self.chat_dir, "chatLogs_*.edb")):
@@ -498,11 +456,7 @@ class KakaoSession:
         return out
 
     def readable_rooms(self, refresh=False):
-        """Rooms whose DEK is resident in memory right now (readable without
-        opening the room). Resolves every room plus the name/room system DBs
-        in a single memory pass. Re-scans memory by itself when a room it
-        could not read has had activity since the last scan, so a long-lived
-        server keeps picking up rooms that become active later."""
+        """Refresh after activity in previously unreadable rooms."""
         files = self.list_chatlog_files()
         if not refresh and self._unknown_room_active_since_scan(files):
             refresh = True
@@ -526,11 +480,8 @@ class KakaoSession:
         rooms.sort(key=lambda r: r["mtime"], reverse=True)
         return rooms
 
-    # -- messages ----------------------------------------------------------
     def messages(self, rid, limit=30, since=None, oldest_first=False):
-        """Messages of a room, returned oldest-first. By default the newest
-        `limit` (after `since`); with oldest_first=True the oldest `limit`
-        after `since`, for paging forward without gaps."""
+        """Always chronological; oldest_first pages forward instead of taking the tail."""
         path = self._chatlog_path(rid)
         if not os.path.exists(path):
             raise FileNotFoundError(
@@ -568,9 +519,7 @@ class KakaoSession:
             rid, limit=limit, since=since, oldest_first=oldest_first)
 
     def _format_msg(self, r, names):
-        # Minimal, non-sensitive record: name + time + text + attachment only.
-        # Never phone numbers or other personal identifiers. author_id is kept
-        # out; `log_id` is an opaque message key needed for dedup/downloads.
+        # No author IDs or phone numbers; log_id is needed for deduplication and downloads.
         aid = r["authorId"]
         own = self.own_user_id()
         if aid and own and aid == own:
@@ -593,9 +542,7 @@ class KakaoSession:
 
     @staticmethod
     def _attachment(mtype, att):
-        """Extract attachment metadata (incl. download URL) for media types.
-        `sha1` and `size` are what KakaoTalk declared for the file, used to
-        check a download is exactly that file."""
+        """Keep declared SHA-1 and size for download verification."""
         try:
             j = json.loads(att)
         except (ValueError, TypeError):
@@ -628,10 +575,7 @@ class KakaoSession:
 
 
 def fetch_to_file(url, dest_path, max_bytes=200 << 20, timeout=30):
-    """Stream an attachment from its signed CDN url (served plaintext; urls
-    expire) into dest_path. Returns (size, sha1_hex). Raises urllib's
-    HTTPError (with .code) on HTTP errors and ValueError when larger than
-    max_bytes (the partial file is removed)."""
+    """Return size and SHA-1; remove partial downloads even on size errors."""
     import hashlib
     import urllib.request
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -653,18 +597,3 @@ def fetch_to_file(url, dest_path, max_bytes=200 << 20, timeout=30):
             os.remove(dest_path)
         raise
     return size, h.hexdigest()
-
-
-def download_attachment(url, dest_path, timeout=30):
-    """Download an attachment from its signed CDN url to dest_path.
-
-    Modern KakaoTalk media (talk.kakaocdn.net) is served plaintext over a
-    signed url; no decryption is needed. URLs expire, so fetch promptly.
-    """
-    import urllib.request
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-    with open(dest_path, "wb") as f:
-        f.write(data)
-    return {"path": dest_path, "bytes": len(data)}

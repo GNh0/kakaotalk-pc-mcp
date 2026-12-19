@@ -1,12 +1,4 @@
-"""Where the tool keeps its data.
-
-Default: %LOCALAPPDATA%\\kakaotalk-pc-mcp — outside the program folder, so the
-program folder can sit on the desktop or in a synced folder (SQLite's WAL is
-not safe on network or cloud-synced folders) and sharing the program folder
-never shares chats. KAKAOTALK_MCP_DATA overrides it.
-
-Older versions kept data in <program folder>\\data; data_dir() moves it once.
-"""
+"""Keep chats outside shared program folders: synced drives are unsafe for SQLite WAL."""
 from __future__ import annotations
 
 import os
@@ -27,8 +19,7 @@ def default_dir():
 
 
 def data_dir():
-    """The data folder, created if needed. Moves an older version's
-    <program folder>\\data here the first time (same drive: one rename)."""
+    """Move legacy data once, by rename on the same drive."""
     target = default_dir()
     if os.path.isdir(LEGACY) and not os.path.exists(target) \
             and os.path.normcase(os.path.abspath(LEGACY)) != os.path.normcase(os.path.abspath(target)):
@@ -36,8 +27,7 @@ def data_dir():
         try:
             os.rename(LEGACY, target)
         except OSError:
-            # another drive, or a file still open: copy, then keep the
-            # original as a marked backup instead of deleting it
+            # Cross-drive or open files: keep the original as a backup.
             if not os.path.exists(target):
                 shutil.copytree(LEGACY, target)
                 os.rename(LEGACY, LEGACY + ".moved-%s" % time.strftime("%Y%m%d%H%M%S"))
@@ -46,6 +36,5 @@ def data_dir():
 
 
 def legacy_leftovers():
-    """Data an older, still-running server wrote to the old folder after the
-    move (its process keeps the old code until the AI app restarts)."""
+    """A server still running the old code may write here after migration."""
     return LEGACY if os.path.isdir(LEGACY) else None

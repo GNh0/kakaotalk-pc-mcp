@@ -1,17 +1,4 @@
-"""Non-LLM sync entrypoint for scheduled capture.
-
-Runs the same work as the MCP `sync` tool: decrypt new messages for the
-logged-in account's watchlist (or given rooms) and append them to that
-account's own per-room logs. Does nothing if the logged-in account is not
-registered.
-Prints a one-line summary and exits. Exit code 0 on success, 2 if KakaoTalk
-is not running (so a scheduler can treat it as a skip rather than an error).
-
-Intended to be run periodically by Windows Task Scheduler / cron, e.g.
-    python sync_cli.py
-    python sync_cli.py --rooms "<room name>,<room_id>"
-No LLM is involved; this is a plain process.
-"""
+"""Scheduled capture for registered accounts; exit 2 when KakaoTalk is not running."""
 from __future__ import annotations
 
 import argparse
@@ -23,7 +10,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from kakao import engine, paths
-from kakao.store import Accounts
+from kakao.rooms import any_matches, split_rooms
+from kakao.store import Accounts, TIME_FORMAT
 
 LOG_MAX = 1 << 20          # sync.log is rotated beyond this
 
@@ -40,15 +28,7 @@ def _log_path(requested, data):
 
 
 def _resolve_any(s, query):
-    q = str(query).strip()
-    for r in s.readable_rooms():
-        if r["room_id"] == q:
-            return r["room_id"], r["name"]
-    cand = [(str(cid), s.room_name(cid)) for cid in s.rooms()]
-    for rid, name in cand:
-        if rid == q:
-            return rid, name
-    matches = [(rid, name) for rid, name in cand if q and q.lower() in name.lower()]
+    matches = any_matches(s, query)
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
@@ -78,7 +58,7 @@ def main(argv=None):
             except OSError:
                 pass
 
-    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    stamp = datetime.datetime.now().strftime(TIME_FORMAT)
     pid = engine.find_kakao_pid()
     if pid is None:
         emit("[%s] KakaoTalk not running; skipped." % stamp)
@@ -96,13 +76,12 @@ def main(argv=None):
 
     if args.rooms.strip():
         targets = []
-        for q in [x for x in args.rooms.replace(",", " ").split() if x]:
+        for q in split_rooms(args.rooms):
             try:
                 targets.append(_resolve_any(s, q))
             except Exception as e:
                 emit("[%s] %s" % (stamp, e))
     else:
-        # only rooms the user asked to record continuously
         targets = list(store.auto_rooms().items())
 
     if not targets:
@@ -151,7 +130,6 @@ def _reason(e, hide):
 
 
 def _compact_daily(store, data):
-    """Give free database space back about once a day."""
     mark = os.path.join(data, "compact.stamp")
     try:
         if os.path.exists(mark) and time.time() - os.path.getmtime(mark) < 86400:
