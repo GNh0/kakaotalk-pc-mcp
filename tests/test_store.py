@@ -104,6 +104,9 @@ def test_import_legacy_and_quarantine(env, store):
         assert store.vault.open(raw, b"quarantine") == b"broken"
     archive, = Path(store.base).glob("legacy-*/101.jsonl.enc")
     assert store.vault.open(archive.read_bytes(), b"legacy") == original
+    os.utime(archive.parent, (START, START))
+    store.import_legacy()
+    assert not archive.parent.exists()
 
 
 def test_resume_conversion_including_files(env, store):
@@ -266,6 +269,153 @@ def test_same_month_user_file(env, store):
     store.capture("101", source([msg(2)]))
     env.acc.set_encryption(True)
     assert path.read_bytes() == FILE
+
+
+@pytest.mark.parametrize("keep_first", [True, False])
+def test_mirror_redirect(env, store, keep_first):
+    env.acc.set_encryption(False)
+    store.capture("101", source([msg(1)]))
+    path, = Path(store.readable).rglob("*.jsonl")
+    changed = (path.read_bytes() if keep_first else b"") + FILE
+    path.write_bytes(changed)
+    store.capture("101", source([msg(2)]))
+    assert path.read_bytes() == changed
+    new = path.with_name("2024-04 (2).jsonl")
+    assert new.exists()
+    assert str(path) in store.files_kept and store.mirror_redirects == [str(new)]
+    env.acc.store("orbit-a").capture("101", source([msg(3)]))
+    assert [json.loads(line) for line in new.read_bytes().splitlines()] == [msg(2), msg(3)]
+    assert str(path) in env.server.settings(encrypt_logs="on")["files_kept"]
+    assert path.read_bytes() == changed and not new.exists()
+
+
+def test_mirror_retry_after_write_failure(env, store):
+    store.capture("101", source([msg(1)]))
+    path = Path(store._room_dir("101", "101")) / "2024-04.jsonl"
+    path.write_bytes(FILE)
+
+    def blocked(*args):
+        raise PermissionError
+
+    with env.mp.context() as mp:
+        mp.setattr(os, "rename", blocked)
+        env.server.settings(encrypt_logs="off")
+    assert store.room_info("101")["mirrored"] == 0
+    result = env.server.settings(encrypt_logs="off")
+    new = path.with_name("2024-04 (2).jsonl")
+    assert result["mirror_redirects"] == [str(new)]
+    assert result["files_kept"] == [str(path)] and path.read_bytes() == FILE
+    assert json.loads(new.read_bytes()) == msg(1)
+    assert store.room_info("101")["mirrored"] > 0
+
+
+def test_rebuild_locked_mirror(env, store):
+    store.capture("101", source([msg(1)]))
+    env.acc.set_encryption(False)
+    path, = Path(store.readable).rglob("*.jsonl")
+    remove = os.remove
+
+    def locked(p):
+        if Path(p) == path:
+            raise PermissionError
+        remove(p)
+
+    with env.mp.context() as mp:
+        mp.setattr(os, "remove", locked)
+        assert str(path) in env.server.settings(encrypt_logs="on")["files_kept"]
+    store.capture("101", source([msg(2)]))
+    env.acc.set_encryption(False)
+    assert [json.loads(line) for line in path.read_bytes().splitlines()] == [msg(1), msg(2)]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_replaced_during_move(env, store, on):
+    saved_file(env, store)
+    if on:
+        env.acc.set_encryption(False)
+        path, = Path(store.readable).rglob("*luna.txt")
+    else:
+        path, = (p for p in Path(store.files).rglob("*") if p.is_file())
+    move = env.store.Store._record_move
+    before = path.stat()
+    changed = b"x" * before.st_size
+
+    def replace(*args):
+        result = move(*args)
+        path.write_bytes(changed)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return result
+
+    env.mp.setattr(env.store.Store, "_record_move", replace)
+    result = env.server.settings(encrypt_logs=str(on))
+    assert path.exists() and path.read_bytes() == changed
+    assert str(path) in result["files_kept"]
+
+
+def test_registered_conversion_only(env, store):
+    env.acc.set_encryption(False)
+    store.capture("101", source([msg(1)]))
+    env.acc.set_registered("orbit-b")
+    env.acc.set_label("orbit-b", "Frost")
+    other = env.acc.store("orbit-b")
+    other.track("102", "Snow")
+    other.capture("102", source([msg(2)]))
+    path, = Path(other.readable).rglob("*.jsonl")
+    (path.parent / "ice.txt").write_bytes(FILE)
+    env.acc.set_registered("orbit-b", False)
+    result = env.server.settings(encrypt_logs="on")
+    assert path.exists() and result["rooms_converted"] == 1
+    assert result["other_accounts_unconverted"] == 1
+    assert not any(s in str(result) for s in ("Frost", "Snow", "ice.txt", "orbit-b"))
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_legacy_key_required(env, missing):
+    key = Path(env.acc.vault.key_path)
+    if not missing:
+        env.acc.key_ready()
+    path = env.data / "accounts/orbit-a/logs/101.jsonl"
+    path.parent.mkdir(parents=True)
+    nonce = os.urandom(12)
+    ct = AESGCM(os.urandom(32)).encrypt(nonce, json.dumps(msg(1)).encode(), None)
+    original = b"E1:" + base64.b64encode(nonce + ct)
+    path.write_bytes(original)
+    with pytest.raises(env.vault.KeyMissing, match="restore_key"):
+        env.acc.ensure_settings()
+        env.acc.set_registered("orbit-a")
+        env.acc.store("orbit-a")
+    assert key.exists() != missing
+    saved, = env.data.glob("accounts/*/logs/101.jsonl")
+    assert saved.read_bytes() == original
+
+
+def test_repeat_encryption_request(env, store):
+    store.capture("101", source([msg(1)]))
+    env.acc.set_encryption(False)
+    path, = Path(store.readable).rglob("*.jsonl")
+    extra = path.parent / "notes.txt"
+    extra.write_bytes(FILE)
+    env.acc.set_settings(encrypt_logs=True)  # interrupted before opening the stores
+    for count in (1, 0):
+        result = env.server.settings(encrypt_logs="on")
+        assert result["rooms_converted"] == count and not path.exists()
+        assert result["files_kept"] == [str(extra)]
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_plain_legacy_kept(env, store, expired):
+    env.acc.set_encryption(False)
+    logs = Path(store.base) / "logs"
+    logs.mkdir()
+    original = json.dumps(msg(1)).encode()
+    (logs / "101.jsonl").write_bytes(original)
+    store.import_legacy()
+    path, = Path(store.base).glob("legacy-*/101.jsonl")
+    if expired:
+        os.utime(path.parent, (START, START))
+    result = env.server.settings(encrypt_logs="on")
+    assert path.read_bytes() == original
+    assert str(path) in result["files_kept"]
 
 
 def test_replaced_attachment(env, store):

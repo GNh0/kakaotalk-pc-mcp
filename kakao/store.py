@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 import zlib
@@ -213,9 +214,15 @@ class Accounts:
     def _has_encrypted_data(self):
         if os.path.exists(self._sealed):
             return True
-        root = os.path.join(self.base, "accounts")
-        return os.path.isdir(root) and any(
-            os.path.exists(os.path.join(root, d, "store.db")) for d in os.listdir(root))
+        root = Path(self.base, "accounts")
+        if any(root.glob("*/store.db")):
+            return True
+        for folder in (Path(self.base, "logs"), *root.glob("*/logs")):
+            for path in folder.glob("*.jsonl"):
+                with path.open("rb") as f:
+                    if any(line.lstrip().startswith(b"E1:") for line in f):
+                        return True
+        return False
 
     def key_ready(self):
         """Never generate a replacement key for existing chats."""
@@ -359,9 +366,15 @@ class Accounts:
             cache[key] = self._any_store(key)
         return cache[key]
 
-    def all_stores(self):
-        return [(k, self._any_store(k)) for k, e in self._all().items() if e.get("dir")
-                or os.path.isdir(os.path.join(self.base, "accounts", k))]
+    def all_stores(self, report=None):
+        root = Path(self.base, "accounts")
+        stores = [(k, self.store(k)) for k, e in self._all().items()
+                  if e.get("registered") and (e.get("dir") or (root / k).is_dir())]
+        if report is not None and root.is_dir():
+            other = {p for p in root.iterdir() if p.is_dir()} - {Path(st.base) for _, st in stores}
+            if other:
+                report["other_accounts_unconverted"] = len(other)
+        return stores
 
     def inspect_stores(self):
         """Check existing stores without opening a Store or creating SQLite sidecars."""
@@ -395,15 +408,19 @@ class Accounts:
                     pending.add("conversion")
         return bad_rows, pending
 
-    def set_encryption(self, on, cache=None):
+    def set_encryption(self, on, cache=None, report=None):
         self.set_settings(encrypt_logs=bool(on))
-        stores = self.all_stores()
+        stores = self.all_stores(report)
         if cache is not None:
             cache.update(stores)
         # Store construction already converged unless the setting changed concurrently.
         total = sum(st.converted for _, st in stores)
         if stores and self.settings()["encrypt_logs"] != bool(on):
             total += sum(st.converge() for _, st in stores)
+        elif not on:
+            for _, st in stores:
+                if not st.converted:
+                    st._finish_plain()
         return total
 
 
@@ -416,6 +433,8 @@ class Store:
         self.db_path = os.path.join(base_dir, "store.db")
         self.files = os.path.join(base_dir, "files")
         self.tmp = os.path.join(base_dir, "tmp")
+        self.files_kept = []
+        self.mirror_redirects = []
         for d in (base_dir, self.files, self.tmp):
             os.makedirs(d, exist_ok=True)
         self._init_db()
@@ -868,24 +887,49 @@ class Store:
         return out
 
     @staticmethod
-    def _is_mirror(con, rid, path, first_only=False):
-        """Check the first record before appending, every record before deleting."""
+    def _mirror_hash(f, record):
+        if os.fstat(f.fileno()).st_size == record[1]:
+            digest = hashlib.file_digest(f, "sha256")
+            if digest.hexdigest() == record[2]:
+                return digest
+
+    def _write_month(self, folder, month, record, data, rebuild):
+        base = os.path.join(folder, month + ".jsonl")
+        path = os.path.join(folder, record[0]) if record else base
+        if record and not rebuild and not os.path.islink(path):
+            with contextlib.suppress(OSError):
+                with open(path, "r+b") as f:
+                    digest = self._mirror_hash(f, record)
+                    if digest:
+                        f.seek(0, os.SEEK_END)
+                        f.write(data)
+                        digest.update(data)
+                        return [record[0], record[1] + len(data), digest.hexdigest()]
+
+        tmp = tempfile.NamedTemporaryFile(dir=folder, delete=False)
         try:
-            with open(path, encoding="utf-8") as f:
-                found = False
-                for line in f:
-                    m = json.loads(line)
-                    month = time.strftime("%Y-%m", time.localtime(int(m["sent_at"])))
-                    if os.path.basename(path) != month + ".jsonl" or not con.execute(
-                            "SELECT 1 FROM messages WHERE room=? AND mkey=? AND fmt=0 AND body=?",
-                            (rid, str(m["log_id"]), line.rstrip("\n").encode())).fetchone():
-                        return False
-                    found = True
-                    if first_only:
-                        break
-                return found
-        except (KeyError, TypeError, ValueError, OverflowError, OSError):
-            return False
+            with tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            if rebuild and record and not os.path.islink(path):
+                with contextlib.suppress(OSError):
+                    with open(path, "rb") as f:
+                        owned = self._mirror_hash(f, record)
+                    if owned:
+                        os.replace(tmp.name, path)
+                        return [record[0], len(data), hashlib.sha256(data).hexdigest()]
+            dest = _unique(base)
+            os.rename(tmp.name, dest)  # Windows: never replace a newly arrived file
+            if dest != path and os.path.exists(path):
+                if path not in self.files_kept:
+                    self.files_kept.append(path)
+                self.mirror_redirects.append(dest)
+            return [os.path.basename(dest), len(data), hashlib.sha256(data).hexdigest()]
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(tmp.name)
+            raise
 
     def mirror(self, room_id):
         """Mirror failures must not abort capture; retry from the watermark."""
@@ -906,14 +950,13 @@ class Store:
                 by_month = {}
                 for _rowid, sent, body in rows:
                     month = time.strftime("%Y-%m", time.localtime(int(sent)))
-                    by_month.setdefault(month, []).append(bytes(body).decode("utf-8"))
+                    by_month.setdefault(month, []).append(body)
+                mirrors = info.get("mirrors", {})
+                newline = os.linesep.encode()
                 for month, lines in by_month.items():
-                    path = os.path.join(folder, month + ".jsonl")
-                    if os.path.exists(path) and not self._is_mirror(con, rid, path, first_only=True):
-                        continue  # not our mirror
-                    with open(path, "a", encoding="utf-8") as f:
-                        f.write("\n".join(lines) + "\n")
-                self._put_room(con, room_id, mirrored=max(r[0] for r in rows))
+                    data = newline.join(lines) + newline
+                    mirrors[month] = self._write_month(folder, month, mirrors.get(month), data, not wm)
+                self._put_room(con, room_id, mirrored=max(r[0] for r in rows), mirrors=mirrors)
                 return len(rows)
         except Exception:
             return 0
@@ -922,6 +965,20 @@ class Store:
     def _pending_files(con, target):
         return con.execute("SELECT COUNT(*) FROM attachments WHERE state='saved' "
                            "AND file_fmt IS NOT ?", (target,)).fetchone()[0]
+
+    def _finish_plain(self):
+        for room_id in self._rooms():
+            self.mirror(room_id)
+        managed = set()
+        with self._db() as con:
+            for rid, blob in con.execute("SELECT id, info FROM rooms WHERE fmt=0"):
+                info = json.loads(blob)
+                folder = Path(self._room_dir(info["room_id"], info["name"]))
+                managed.update(folder / rec[0] for rec in info.get("mirrors", {}).values())
+                managed.update(folder / path for path, in con.execute(
+                    "SELECT path FROM attachments WHERE room=? AND file_fmt=0", (rid,)))
+        self.files_kept.extend(str(p) for p in Path(self.readable).rglob("*")
+                               if p.is_file() and p not in managed and str(p) not in self.files_kept)
 
     def converge(self):
         """Resume one transaction per room, then one file at a time."""
@@ -946,8 +1003,9 @@ class Store:
                     with self._db(write=True) as con:
                         con.execute("UPDATE quarantine SET raw=? WHERE id=? AND raw=?",
                                     (self.vault.seal(raw, b"quarantine"), qid, raw))
-        if os.path.isdir(self.readable) and (target == ENC or changed):
-            if target == ENC:
+            self.files_kept.extend(str(p) for p in Path(self.base).glob("legacy-*/*")
+                                   if p.is_file() and p.suffix != ".enc")
+            if os.path.isdir(self.readable):
                 rooms = self._rooms()
                 for d in os.listdir(self.readable):
                     if "_" in d and d.rpartition("_")[2] in rooms:
@@ -959,13 +1017,12 @@ class Store:
                 with contextlib.suppress(OSError):
                     os.rmdir(self.readable)
                     os.rmdir(os.path.dirname(self.readable))
-            self.files_kept = [os.path.join(root, f) for root, _, files in os.walk(self.readable)
-                               for f in files]
+                self.files_kept.extend(os.path.join(root, f) for root, _, files in os.walk(self.readable)
+                                       for f in files)
         if target == PLAIN and (changed or pending_files):
             if pending_files:
                 self._convert_files(target)
-            for room_id in self._rooms():
-                self.mirror(room_id)
+            self._finish_plain()
         self.unconverted = 0
         if pending_files:
             with self._db() as con:
@@ -981,15 +1038,18 @@ class Store:
             room_id = info["room_id"]
             if target == PLAIN:
                 info["mirrored"] = 0
-            elif info.get("mirrored") and os.path.isdir(self.readable):
+            elif info.get("mirrors") and os.path.isdir(self.readable):
                 folder = self._room_dir(room_id, info["name"])
-                for fn in os.listdir(folder):
-                    if not re.fullmatch(r"\d{4}-\d{2}\.jsonl", fn):
+                for month, record in list(info["mirrors"].items()):
+                    path = os.path.join(folder, record[0])
+                    if os.path.islink(path):
                         continue
-                    path = os.path.join(folder, fn)
-                    if self._is_mirror(con, rid, path):
-                        with contextlib.suppress(OSError):  # reported in files_kept
+                    with contextlib.suppress(OSError):  # reported in files_kept
+                        with open(path, "rb") as f:
+                            owned = self._mirror_hash(f, record)
+                        if owned:
                             os.remove(path)
+                            del info["mirrors"][month]
             con.execute("UPDATE rooms SET rkey=?, fmt=?, info=? WHERE id=?",
                         (self._rkey(room_id, target), target,
                          self._pack(info, target, self._aad("room", rid)), rid))
@@ -1029,25 +1089,38 @@ class Store:
                 r = con.execute("SELECT fmt, info FROM rooms WHERE id=?", (rid,)).fetchone()
             info = self._unpack(r[1], r[0], self._aad("room", rid))
             room_id = info["room_id"]
-            tmp = os.path.join(self.tmp, "%s.conv" % os.urandom(8).hex())
+            tmp = copy = os.path.join(self.tmp, "%s.conv" % os.urandom(8).hex())
             try:
                 meta = self._unpack(blob, ifmt, self._aad("att", rid, mkey, n))
                 src = self._att_path(file_fmt, rel, room_id, info["name"])
+                before = os.stat(src)
+                shutil.copyfile(src, tmp)
+                with open(tmp, "rb") as f:
+                    verified = hashlib.file_digest(f, "sha1" if target == ENC else "sha256")
                 if target == ENC:
-                    shutil.copyfile(src, tmp)
-                    with open(tmp, "rb") as f:
-                        if hashlib.file_digest(f, "sha1").hexdigest() != meta.get("sha1"):
-                            continue  # the user replaced the saved file
+                    if verified.hexdigest() != meta.get("sha1"):
+                        continue  # the user replaced the saved file
                 else:
-                    with open(tmp, "wb") as fo:
-                        self.vault.open_file(src, fo, self._aad("file", rid, meta.get("log_id"), n))
-                if self._record_move(rid, mkey, n, room_id, meta, tmp, target):
-                    os.remove(src)
+                    with tempfile.NamedTemporaryFile(dir=self.tmp, delete=False) as fo:
+                        copy = fo.name
+                        self.vault.open_file(tmp, fo, self._aad("file", rid, meta.get("log_id"), n))
+                if self._record_move(rid, mkey, n, room_id, meta, copy, target):
+                    with contextlib.suppress(OSError):
+                        with open(src, "rb") as f:
+                            same = hashlib.file_digest(f, verified.name).digest() == verified.digest()
+                        after = os.stat(src)
+                        if (same and before.st_size == after.st_size
+                                and before.st_mtime_ns == after.st_mtime_ns):
+                            os.remove(src)
+                            continue
+                    if target == PLAIN:
+                        self.files_kept.append(src)  # readable leftovers are listed by converge
             except (OSError, ValueError, InvalidTag, zlib.error):
                 continue          # still pending; retry on reopening
             finally:
-                if os.path.exists(tmp):
-                    os.remove(tmp)
+                for path in {tmp, copy}:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(path)
 
     def _record_move(self, rid, mkey, n, room_id, meta, src, target):
         with self._db(write=True) as con:
@@ -1140,16 +1213,22 @@ class Store:
                 continue
             room_id = fn[:-6]
             msgs, bad = [], []
+            decrypted = False
             with open(os.path.join(logs, fn), encoding="utf-8") as f:
                 for ln in f:
                     ln = ln.strip()
                     if not ln:
                         continue
                     try:
-                        text = self.vault.open_legacy_line(ln) if ln.startswith("E1:") else ln
-                        msgs.append(json.loads(text))
+                        if ln.startswith("E1:"):
+                            msgs.append(json.loads(self.vault.open_legacy_line(ln)))
+                            decrypted = True
+                        else:
+                            msgs.append(json.loads(ln))
                     except Exception:
                         bad.append(ln)
+            if not decrypted and any(ln.startswith("E1:") for ln in bad):
+                raise KeyMissing("Cannot open legacy logs. Restore the right key (restore_key).")
             for i in range(0, len(msgs), 2000):
                 imported += len(self._write_batch(room_id, msgs[i:i + 2000]))
             with self._db(write=True) as con:
@@ -1193,5 +1272,13 @@ class Store:
         cutoff = time.time() - LEGACY_KEEP_DAYS * 86400
         for d in os.listdir(self.base):
             p = os.path.join(self.base, d)
-            if d.startswith("legacy-") and os.path.isdir(p) and os.path.getmtime(p) < cutoff:
-                shutil.rmtree(p, ignore_errors=True)
+            if not d.startswith("legacy-") or not os.path.isdir(p) or os.path.getmtime(p) >= cutoff:
+                continue
+            with contextlib.suppress(OSError, InvalidTag, ValueError):
+                files = list(Path(p).iterdir())
+                if all(f.suffix == ".enc" and not f.is_symlink() for f in files):
+                    for f in files:
+                        self.vault.open(f.read_bytes(), b"legacy")
+                    for f in files:
+                        f.unlink()
+                    os.rmdir(p)

@@ -337,10 +337,10 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
              attachment_types: str | list[str] = "", max_attachment_mb: int = 0,
              room: str = "", account: str = "") -> dict:
     """Show or change settings only on user request or answer. Omit to keep values.
-    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts everything already
-    saved (on, the default: only this Windows user can open the logs; off: a readable database,
-    monthly JSONL files and attachments under their own names). Report files_kept (files the
-    user added, left in place) and attachments_unconverted (missing or unreadable) to the user.
+    Flags: on/off, yes/no, true/false or 1/0. encrypt_logs converts registered accounts
+    (on by default: this Windows user only; off: readable database, monthly JSONL and named
+    attachments). Old-data backups stay as they are. Report files_kept, mirror_redirects,
+    attachments_unconverted and other_accounts_unconverted.
     save_attachments turns attachment copies on or off and can fetch older media now. With room
     (a saved room's ID or part of its name, optional account) only save_attachments applies, to
     that room; 'default' follows the general setting.
@@ -381,12 +381,13 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
     if change:
         _ACC.set_settings(**change)
     stores = {}
-    if enc is not None and enc != _ACC.settings()["encrypt_logs"]:
-        out["rooms_converted"] = _ACC.set_encryption(enc, stores)
+    if enc is not None:
+        out["rooms_converted"] = _ACC.set_encryption(enc, stores, out)
         out["attachments_unconverted"] = sum(st.unconverted for st in stores.values())
-        kept = [f for st in stores.values() for f in st.files_kept]
-        if kept:
-            out["files_kept"] = kept
+        for field in ("files_kept", "mirror_redirects"):
+            paths = [p for st in stores.values() for p in getattr(st, field)]
+            if paths:
+                out[field] = paths
     if _ACC.settings().get("save_attachments") and change:
         # links expire: save what is still available right away
         saved = {}
@@ -405,7 +406,7 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
 @mcp.tool()
 def usage() -> dict:
     """Show disk use by account, room and attachment type/year. Limit future copies via settings.
-    Active logs stay; migration backups expire after 14 days."""
+    Only fully encrypted migration backups expire after 14 days."""
     out = {"data_folder": _ACC.base, "accounts": {}}
     for key in _ACC.registered():
         out["accounts"][key] = dict(name=_ACC.label(key), **_ACC.store(key).usage())
@@ -589,7 +590,10 @@ def sync(rooms: str = "") -> dict:
             result.append(r)
         except Exception as e:
             result.append({"room_id": rid, "name": name, "skipped": str(e)})
-    return _with_setup({"account": _ACC.label(s.account), "synced": result})
+    out = {"account": _ACC.label(s.account), "synced": result}
+    if st.mirror_redirects:
+        out.update(files_kept=st.files_kept, mirror_redirects=st.mirror_redirects)
+    return _with_setup(out)
 
 
 def _parse_when(value):
@@ -655,6 +659,8 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
         out["attachments_saved_now"] = saved
     if note:
         out["note"] = note
+    if st.mirror_redirects:
+        out.update(files_kept=st.files_kept, mirror_redirects=st.mirror_redirects)
     return _with_setup(out)
 
 

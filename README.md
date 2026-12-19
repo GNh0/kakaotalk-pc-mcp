@@ -138,7 +138,8 @@ When the target does not exist, `install.py add` migrates an old `data` folder.
 If the move fails, copying can leave a `data.moved-*` backup in the project.
 `python install.py doctor` flags both leftover `data` and `data.moved-*` paths
 without moving them. Exclude them and watcher output before sharing the folder.
-Imported rooms are checked; unreadable old lines are set aside in quarantine.
+Imported rooms are checked. If no encrypted line in a file opens, import stops
+and keeps the originals; other unreadable lines go to quarantine.
 
 ```
 settings.json                   settings (no chat data)
@@ -163,17 +164,19 @@ readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachme
   accounts do not check a login.
 - **Plain:** the database keeps readable rows and each room has monthly
   `.jsonl` files and saved attachments with readable, timestamped names.
-  Mode changes convert existing account stores and resume on reopening.
-  Re-encryption removes managed copies, not other files. Check `files_kept`
-  for remaining readable files and `attachments_unconverted` for pending copies.
+  Mode changes convert registered accounts only; `other_accounts_unconverted`
+  counts skipped stores. Repeat the request to resume. Re-encryption removes
+  managed copies only. Check `files_kept` for retained files, `mirror_redirects`
+  for alternate JSONL paths and `attachments_unconverted` for pending copies.
 - **Attachments:** decide whether to keep copies when prompted. The setup
   question appears at most once per server process while unanswered.
   Recommended: images and files up to 25 MB each, videos off. Links expire
   (photos in about three days). Automatic copies are checked against size
   and SHA-1 when provided; conflicting filenames are made unique.
-- **Retention:** active logs and saved attachments do not expire. On opening
-  a store, migration backup folders (`legacy-*`) older than 14 days by
-  modification time are removed. This is not a cleanup of `data.moved-*`.
+- **Retention:** active logs and saved attachments do not expire. Only fully
+  encrypted migration backup folders (`legacy-*`) older than 14 days are removed
+  on store opening. Re-encryption lists plain backups in `files_kept`.
+  This does not clean up `data.moved-*`.
   Use `usage` to check space.
 
 ## Privacy

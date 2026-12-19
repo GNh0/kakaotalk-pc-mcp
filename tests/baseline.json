@@ -155,7 +155,7 @@
       },
       {
         "name": "settings",
-        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts everything already\n    saved (on, the default: only this Windows user can open the logs; off: a readable database,\n    monthly JSONL files and attachments under their own names). Report files_kept (files the\n    user added, left in place) and attachments_unconverted (missing or unreadable) to the user.\n    save_attachments turns attachment copies on or off and can fetch older media now. With room\n    (a saved room's ID or part of its name, optional account) only save_attachments applies, to\n    that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
+        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags: on/off, yes/no, true/false or 1/0. encrypt_logs converts registered accounts\n    (on by default: this Windows user only; off: readable database, monthly JSONL and named\n    attachments). Old-data backups stay as they are. Report files_kept, mirror_redirects,\n    attachments_unconverted and other_accounts_unconverted.\n    save_attachments turns attachment copies on or off and can fetch older media now. With room\n    (a saved room's ID or part of its name, optional account) only save_attachments applies, to\n    that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -198,7 +198,7 @@
       },
       {
         "name": "usage",
-        "description": "Show disk use by account, room and attachment type/year. Limit future copies via settings.\n    Active logs stay; migration backups expire after 14 days.",
+        "description": "Show disk use by account, room and attachment type/year. Limit future copies via settings.\n    Only fully encrypted migration backups expire after 14 days.",
         "inputSchema": {
           "type": "object",
           "properties": {}
