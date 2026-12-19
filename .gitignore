@@ -19,3 +19,7 @@ __pycache__/
 _*.py
 _*.out
 _*.txt
+
+# test output
+.pytest_cache/
+tests/current.json

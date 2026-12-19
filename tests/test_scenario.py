@@ -1,0 +1,95 @@
+import asyncio
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from offline import FILE, KEYS, PAGE, RESERVE, START, chat_image, chat_rows, edb, offline, user
+from snapshot import normalize, scenario, tool_list
+
+
+def test_all_tools_against_snapshot():
+    baseline = Path(__file__).with_name("baseline.json").read_text(encoding="utf-8")
+    # The snapshot was recorded in KST. Dates in the scenario use local wall time.
+    for delta in (0, 60, 120):
+        baseline = baseline.replace(str(1713142800 + delta), str(START + delta))
+    baseline = baseline.replace("1970-01-01 09:00:00", str(datetime.fromtimestamp(0)))
+    expected = json.loads(baseline)
+    with asyncio.Runner() as runner, offline() as env:
+        tools = runner.run(tool_list(env.server))
+        calls = scenario(env)
+        assert {v["tool"] for v in calls.values()} == {t["name"] for t in tools["tools"]}
+        if env.compat:  # v1 and v2 emit different schema annotations
+            assert tools == expected["tools/list"]
+        assert normalize(calls, env.root) == expected["calls"]
+        for step in ("live", "plain_copy", "copy"):
+            path, = calls[step]["result"]["paths"]
+            assert Path(path).read_bytes() == FILE
+        export = Path(calls["export"]["result"]["file"])
+        assert "별콩: [moon.txt]" in export.read_text(encoding="utf-8")
+        assert (export.parent / "attachments/moon.txt").read_bytes() == FILE
+
+
+def test_native_import(env):
+    if env.compat:
+        pytest.xfail("server.py imports FastMCP, which mcp 2.x removed")
+    assert sys.modules["server"] is env.server
+
+
+@pytest.mark.xfail(strict=True, reason="First registration calls note before the registry entry exists")
+def test_default_profile_label(env):
+    user(env)
+    assert env.server.register_account()["account"] == "루미"
+
+
+def test_encrypted_pages_and_wal(env):
+    base = chat_image(chat_rows(1))
+    final = chat_image(chat_rows(600))
+    db = env.root / "sample.edb"
+    edb(db, "101", base)
+    with env.engine.open_decrypted(str(db), KEYS["101"]) as con:
+        assert con.execute("select count(*) from chatLogs").fetchone()[0] == 1
+    edb(db, "101", base, final)
+    with Path(str(db) + "-wal").open("ab") as wal:
+        wal.write(b"partial frame")
+    got = env.engine.decrypt_image(str(db), KEYS["101"])
+    assert len(got) == len(final) > len(base)
+    for i in range(0, len(final), PAGE):
+        assert got[i:i + PAGE - RESERVE] == final[i:i + PAGE - RESERVE]
+    with env.engine.open_decrypted(str(db), KEYS["101"]) as con:
+        assert con.execute("select count(*) from chatLogs").fetchone()[0] == 600
+        assert con.execute("pragma integrity_check").fetchone()[0] == "ok"
+    assert not list(env.root.glob("kktmp_*"))
+
+
+def test_session_cache_and_paging(env):
+    user(env)
+    session = env.engine.KakaoSession()
+    assert [r["room_id"] for r in session.readable_rooms()] == ["101", "102"]
+    assert session.own_user_id() == 7 and session.own_name() == "루미"
+    assert session.names() == {8: "별콩", 9: "Clover"}
+    assert [m["log_id"] for m in session.fetcher("101")(START, 2, True)] == [2, 3]
+    assert [m["log_id"] for m in session.messages("101", 2)] == [3, 4]
+    assert len(env.scans) == 1
+    with pytest.raises(RuntimeError, match="not readable"):
+        session.messages("103")
+    assert len(env.scans) == 2
+    with pytest.raises(FileNotFoundError):
+        session.messages("999")
+
+
+@pytest.mark.parametrize("code", [403, 404, 410])
+def test_expired_link(env, code):
+    user(env)
+    env.server.register_account("Nova")
+
+    def expired(*args):
+        exc = OSError()
+        exc.code = code
+        raise exc
+
+    env.mp.setattr(env.engine, "fetch_to_file", expired)
+    with pytest.raises(RuntimeError, match=f"expired .*HTTP {code}"):
+        env.server.download_attachment("101", 3)

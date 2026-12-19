@@ -1,0 +1,1835 @@
+{
+  "tools/list": {
+    "_meta": {
+      "io.modelcontextprotocol/serverInfo": {
+        "name": "kakaotalk-local",
+        "version": ""
+      }
+    },
+    "ttlMs": 0,
+    "cacheScope": "private",
+    "tools": [
+      {
+        "name": "status",
+        "description": "Report whether KakaoTalk is running, which account is logged in, whether\n    it is registered, how many rooms are readable now, and whether scheduled\n    automatic capture is on.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "register_account",
+        "description": "Register the currently logged-in KakaoTalk account so it can be read and\n    logged. Only register your own accounts. Each registered account keeps its\n    own watchlist and logs. `label` optionally names it (default: its profile\n    nickname).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "default": "",
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "unregister_account",
+        "description": "Stop reading and logging the currently logged-in account. Its existing\n    logs are kept on disk but no longer shown.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "label_account",
+        "description": "Rename the currently logged-in (registered) account, e.g. \"회사\".\n    By default an account shows as its profile nickname.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "label"
+          ]
+        }
+      },
+      {
+        "name": "list_rooms",
+        "description": "List the chat rooms that can be read right now (their keys are resident\n    in KakaoTalk's memory), most recently active first.\n\n    Returns room_id, name, and last_active time. Reading a room does NOT open\n    it or mark it read.\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "read_room",
+        "description": "Read the most recent messages from a room.\n\n    `room` may be the room_id or part of the room name (as shown by list_rooms).\n    Returns messages oldest-to-newest with sender name, time, text, and any\n    attachment metadata (image/video/file with a download url).\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "limit": {
+              "default": 30,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      },
+      {
+        "name": "search_room",
+        "description": "Search a room's recent messages by keyword and/or sender name.\n\n    `room` is a room_id or name substring. `keyword` matches message text\n    (case-insensitive). `sender` matches the sender's display name.\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "keyword": {
+              "default": "",
+              "type": "string"
+            },
+            "sender": {
+              "default": "",
+              "type": "string"
+            },
+            "limit": {
+              "default": 50,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      },
+      {
+        "name": "new_messages",
+        "description": "Return messages newer than the `since` unix timestamp.\n\n    Without `room`, scans every readable room and returns only those with new\n    messages — use this to poll for incoming chats. With `room`, limits to one.\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "since": {
+              "type": "integer"
+            },
+            "room": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since"
+          ]
+        }
+      },
+      {
+        "name": "download_attachment",
+        "description": "Save a message's image/video/file into a folder under a readable name\n    (files keep their original name). Uses the saved copy when there is one —\n    that works after the link expired and with KakaoTalk closed. Otherwise\n    downloads from KakaoTalk's link, which expires within days.\n    `room` is a room_id or name, `log_id` comes from read_log/read_room.\n    Default folder: Downloads/kakao_media.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "log_id": {
+              "type": "integer"
+            },
+            "save_dir": {
+              "default": "",
+              "type": "string"
+            },
+            "account": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "room",
+            "log_id"
+          ]
+        }
+      },
+      {
+        "name": "settings",
+        "description": "Show or change how saved logs are kept (empty = leave as is). Change\n    these only when the user asks or answers the one-time setup question.\n\n    `encrypt_logs`: 'on' (default) keeps logs and saved attachments encrypted\n    with a key only this Windows user can open; 'off' keeps a readable copy\n    (monthly .jsonl files and attachments under their own names). Switching\n    converts everything already saved.\n    `save_attachments`: 'on' keeps copies of attachments when messages are\n    logged (links expire within days); 'off' keeps only the messages. With\n    `room` it applies to that saved room only ('default' = follow the\n    general setting).\n    `attachment_types`: comma list of image, file, video.\n    `max_attachment_mb`: larger attachments are skipped (not deleted later).\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "encrypt_logs": {
+              "default": "",
+              "type": "string"
+            },
+            "save_attachments": {
+              "default": "",
+              "type": "string"
+            },
+            "attachment_types": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              ],
+              "default": ""
+            },
+            "max_attachment_mb": {
+              "default": 0,
+              "type": "integer"
+            },
+            "room": {
+              "default": "",
+              "type": "string"
+            },
+            "account": {
+              "default": "",
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "usage",
+        "description": "How much disk the saved logs and attachments use, per account and\n    room, attachments by type and year. Nothing is ever deleted\n    automatically; to save space, narrow attachment_types or\n    max_attachment_mb, or turn attachments off for a room (settings).",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "backup_key",
+        "description": "Write a recovery file for the encryption key of the saved logs — only\n    when the user chose to. It matters only if they keep a copy of the data\n    folder elsewhere: after a Windows reinstall or on another PC, that copy\n    opens only with this file. Without `password` the file itself is the\n    key (whoever holds it can open the logs); with one (8+ characters, passes\n    through this chat) it is wrapped. Ask where to keep it — not next to a\n    copy of the logs. Restoring needs one of the accounts registered now to\n    be logged in to KakaoTalk.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "save_path": {
+              "type": "string"
+            },
+            "password": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "save_path"
+          ]
+        }
+      },
+      {
+        "name": "restore_key",
+        "description": "Restore the encryption key from a recovery file made by backup_key\n    (after a Windows reinstall or on another PC, with the data folder copied\n    back). KakaoTalk must be running and logged in with one of the accounts\n    the file was made for. Refuses if a key already exists, so it never\n    replaces a working key.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "password": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      },
+      {
+        "name": "export_log",
+        "description": "Write a saved room's log as a readable plain-text file, plus its saved\n    attachments, into a folder (default Downloads/kakao_export/<room>). Use\n    when the user wants a plain copy; the export is not encrypted.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "save_dir": {
+              "default": "",
+              "type": "string"
+            },
+            "account": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      },
+      {
+        "name": "track",
+        "description": "Save a room for the logged-in account. Use only when the user wants the\n    room recorded from now on (in any wording): auto=True marks it for\n    continuous capture by the scheduled task. auto=False keeps it as an on-demand room\n    (captured only when read). If `auto_capture_running` is false, ask the\n    user whether to turn automatic capture on (`python install.py sync-on`\n    in the project folder) — never turn it on without being asked.\n    `room` is a room_id or name.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "auto": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      },
+      {
+        "name": "untrack",
+        "description": "Remove a room from a registered account's watchlist (default: the\n    account it is tracked under). Its existing log is kept.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "account": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      },
+      {
+        "name": "list_tracked",
+        "description": "List saved rooms of every registered account: whether each is recorded\n    automatically (`auto`) or only on demand, how many messages are logged and\n    the last captured time. Works even if KakaoTalk is not running.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        }
+      },
+      {
+        "name": "sync",
+        "description": "Capture new messages into the logged-in account's own logs.\n\n    Decrypts only messages newer than the last capture and appends them.\n    `rooms` is a comma-separated list of room_ids/names; empty = that\n    account's whole watchlist. Rooms not readable right now (no key in memory)\n    are skipped and reported. Unregistered accounts are never captured.\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "rooms": {
+              "default": "",
+              "type": "string"
+            }
+          }
+        }
+      },
+      {
+        "name": "read_log",
+        "description": "Read a room's saved log, newest messages last.\n\n    Reads the saved log of a registered account, so it works even when the\n    room is not currently readable or KakaoTalk is closed — prefer it for\n    tracked rooms. Optional filters: `keyword` (message text), `sender`\n    (name), `since` / `until` (\"YYYY-MM-DD\", \"YYYY-MM-DD HH:MM\" or unix\n    seconds; `until` is exclusive). If the room is tracked under several\n    accounts, pass `account` (its name). `last_captured` tells how fresh the\n    log is.\n\n    Rooms are captured on demand: a room not saved yet is saved for the\n    logged-in account (on demand only, not recorded automatically;\n    `newly_saved: true`), and a room that is not auto-recorded gets its new\n    messages captured now when KakaoTalk is running. Rooms the user asked to\n    record continuously (`auto`) are kept fresh by the scheduled task.\n    Attachments show `saved: true` when a copy is kept (get it with\n    download_attachment).\n    ",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "room": {
+              "type": "string"
+            },
+            "limit": {
+              "default": 50,
+              "type": "integer"
+            },
+            "account": {
+              "default": "",
+              "type": "string"
+            },
+            "keyword": {
+              "default": "",
+              "type": "string"
+            },
+            "sender": {
+              "default": "",
+              "type": "string"
+            },
+            "since": {
+              "default": "",
+              "type": "string"
+            },
+            "until": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "room"
+          ]
+        }
+      }
+    ],
+    "resultType": "complete"
+  },
+  "calls": {
+    "stopped": {
+      "tool": "status",
+      "args": {},
+      "result": {
+        "running": false,
+        "message": "KakaoTalk is not running. Start and log in, then retry."
+      }
+    },
+    "stopped_read": {
+      "tool": "list_rooms",
+      "args": {},
+      "error": {
+        "type": "RuntimeError",
+        "message": "KakaoTalk is not running. Start and log in to KakaoTalk, then retry."
+      }
+    },
+    "unknown": {
+      "tool": "status",
+      "args": {},
+      "result": {
+        "running": true,
+        "pid": -123,
+        "account": "계정-orbit-",
+        "registered": false,
+        "auto_capture_running": false,
+        "note": "This account is not registered, so nothing is read or logged. Call register_account() only if it is your own."
+      }
+    },
+    "refused": {
+      "tool": "read_room",
+      "args": {
+        "room": "101"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "The logged-in KakaoTalk account is not registered, so it is not read or logged. If it is your own account, call register_account()."
+      }
+    },
+    "refused_sync": {
+      "tool": "sync",
+      "args": {},
+      "error": {
+        "type": "RuntimeError",
+        "message": "The logged-in KakaoTalk account is not registered, so it is not read or logged. If it is your own account, call register_account()."
+      }
+    },
+    "register": {
+      "tool": "register_account",
+      "args": {},
+      "result": {
+        "account": "계정-orbit-",
+        "registered": true,
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "empty_label": {
+      "tool": "label_account",
+      "args": {
+        "label": "  "
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "label is empty"
+      }
+    },
+    "label": {
+      "tool": "label_account",
+      "args": {
+        "label": "  Nova  "
+      },
+      "result": {
+        "account": "Nova"
+      }
+    },
+    "ready": {
+      "tool": "status",
+      "args": {},
+      "result": {
+        "running": true,
+        "pid": -123,
+        "account": "Nova",
+        "registered": true,
+        "auto_capture_running": false,
+        "readable_room_count": 2,
+        "note": "A room is readable once it has been active this session. Rooms not listed have no key in memory yet.",
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": null,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        },
+        "data_folder": "<TEMP>/data",
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "rooms": {
+      "tool": "list_rooms",
+      "args": {},
+      "result": [
+        {
+          "room_id": "101",
+          "name": "Moon Lab",
+          "last_active": "2024-04-15 10:02:00"
+        },
+        {
+          "room_id": "102",
+          "name": "Moon Dock",
+          "last_active": "2024-04-15 10:00:00"
+        }
+      ]
+    },
+    "ambiguous": {
+      "tool": "read_room",
+      "args": {
+        "room": "Moon"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "Ambiguous room 'Moon'. Matches: Moon Lab (101); Moon Dock (102)"
+      }
+    },
+    "unknown_room": {
+      "tool": "read_room",
+      "args": {
+        "room": "missing"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "No readable room matches 'missing'. Use list_rooms to see what is readable now."
+      }
+    },
+    "read": {
+      "tool": "read_room",
+      "args": {
+        "room": "LAB"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "count": 4,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-a",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:00:00"
+          },
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1"
+            },
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ]
+      }
+    },
+    "latest": {
+      "tool": "read_room",
+      "args": {
+        "room": "101",
+        "limit": 0
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ]
+      }
+    },
+    "search": {
+      "tool": "search_room",
+      "args": {
+        "room": "101",
+        "keyword": "Orbit",
+        "sender": "콩"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          }
+        ]
+      }
+    },
+    "new": {
+      "tool": "new_messages",
+      "args": {
+        "since": 1713142800
+      },
+      "result": {
+        "since": 1713142800,
+        "since_str": "2024-04-15 10:00:00",
+        "account": "Nova",
+        "rooms": [
+          {
+            "room_id": "101",
+            "name": "Moon Lab",
+            "messages": [
+              {
+                "log_id": 2,
+                "author": "별콩",
+                "type": 1,
+                "sent_at": 1713142860,
+                "text": "ORBIT 달",
+                "account": "Nova",
+                "sent_at_str": "2024-04-15 10:01:00"
+              },
+              {
+                "log_id": 3,
+                "author": "별콩",
+                "type": 18,
+                "sent_at": 1713142860,
+                "text": "",
+                "attachment": {
+                  "kind": "file",
+                  "url": "https://example.invalid/moon",
+                  "name": "moon.txt",
+                  "size": 11,
+                  "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1"
+                },
+                "account": "Nova",
+                "sent_at_str": "2024-04-15 10:01:00"
+              },
+              {
+                "log_id": 4,
+                "author": "(알 수 없음)",
+                "type": 1,
+                "sent_at": 1713142920,
+                "text": "landing",
+                "account": "Nova",
+                "sent_at_str": "2024-04-15 10:02:00"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "new_room": {
+      "tool": "new_messages",
+      "args": {
+        "since": 1713142860,
+        "room": "Lab"
+      },
+      "result": {
+        "since": 1713142860,
+        "since_str": "2024-04-15 10:01:00",
+        "account": "Nova",
+        "rooms": [
+          {
+            "room_id": "101",
+            "name": "Moon Lab",
+            "messages": [
+              {
+                "log_id": 4,
+                "author": "(알 수 없음)",
+                "type": 1,
+                "sent_at": 1713142920,
+                "text": "landing",
+                "account": "Nova",
+                "sent_at_str": "2024-04-15 10:02:00"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "live": {
+      "tool": "download_attachment",
+      "args": {
+        "room": "101",
+        "log_id": 3
+      },
+      "result": {
+        "paths": [
+          "<TEMP>/home/Downloads/kakao_media/moon.txt"
+        ],
+        "source": "link",
+        "kind": "file"
+      }
+    },
+    "no_file": {
+      "tool": "download_attachment",
+      "args": {
+        "room": "101",
+        "log_id": 2
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "Message 2 has no downloadable attachment."
+      }
+    },
+    "empty": {
+      "tool": "sync",
+      "args": {},
+      "result": {
+        "account": "Nova",
+        "synced": [],
+        "note": "watchlist empty; track a room or pass rooms="
+      }
+    },
+    "track": {
+      "tool": "track",
+      "args": {
+        "room": "Lab"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "auto": true,
+        "auto_capture_running": false,
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "inactive": {
+      "tool": "track",
+      "args": {
+        "room": "103"
+      },
+      "result": {
+        "room_id": "103",
+        "name": "Silent",
+        "account": "Nova",
+        "auto": true,
+        "auto_capture_running": false,
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "sync": {
+      "tool": "sync",
+      "args": {},
+      "result": {
+        "account": "Nova",
+        "synced": [
+          {
+            "room_id": "101",
+            "name": "Moon Lab",
+            "new": 4,
+            "total_logged": 4
+          },
+          {
+            "room_id": "103",
+            "name": "Silent",
+            "skipped": "Room 103 is not readable right now: its key is not in memory. It becomes readable after a message arrives or the room is opened."
+          }
+        ],
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "sync_again": {
+      "tool": "sync",
+      "args": {
+        "rooms": "101,Silent"
+      },
+      "result": {
+        "account": "Nova",
+        "synced": [
+          {
+            "room_id": "101",
+            "name": "Moon Lab",
+            "new": 0,
+            "total_logged": 4
+          },
+          {
+            "room_id": "103",
+            "name": "Silent",
+            "skipped": "Room 103 is not readable right now: its key is not in memory. It becomes readable after a message arrives or the room is opened."
+          }
+        ],
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "demand": {
+      "tool": "read_log",
+      "args": {
+        "room": "Dock"
+      },
+      "result": {
+        "room_id": "102",
+        "name": "Moon Dock",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:00:00",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 5,
+            "author": "Clover",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "dock",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:00:00"
+          }
+        ],
+        "auto": false,
+        "auto_capture_running": false,
+        "newly_saved": true,
+        "setup_question": "First-time setting not chosen yet. Ask the user once whether to save attachments together with the chat logs: KakaoTalk's links expire (images within about 3 days), so a saved copy is the only way to keep them. Recommend images and files up to 25 MB each, videos off (videos take the most space). Then call settings(save_attachments='on' or 'off'; attachment_types / max_attachment_mb if they want otherwise). In the same question, let them choose about a recovery file for the encryption key (saved logs are encrypted by default): none (default; fine unless they keep a copy of the data folder elsewhere, since a dead PC takes the logs with it anyway), a key file without password (simple; whoever has the file can open the logs, so keep it apart from any copy of them), or a password-protected file (safest; the password passes through this chat). Make one only if they pick it (backup_key)."
+      }
+    },
+    "list": {
+      "tool": "list_tracked",
+      "args": {},
+      "result": [
+        {
+          "account": "Nova",
+          "room_id": "101",
+          "name": "Moon Lab",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 4,
+          "last_captured": "2024-04-15 10:02:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "103",
+          "name": "Silent",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 0,
+          "last_captured": "1970-01-01 09:00:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "102",
+          "name": "Moon Dock",
+          "auto": false,
+          "save_attachments": null,
+          "logged": 1,
+          "last_captured": "2024-04-15 10:00:00"
+        }
+      ]
+    },
+    "before": {
+      "tool": "settings",
+      "args": {},
+      "result": {
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": null,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        }
+      }
+    },
+    "bad_flag": {
+      "tool": "settings",
+      "args": {
+        "encrypt_logs": "maybe"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "encrypt_logs must be 'on' or 'off'."
+      }
+    },
+    "bad_kind": {
+      "tool": "settings",
+      "args": {
+        "attachment_types": "sound"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "Unknown attachment type ['sound']; use image, video, file."
+      }
+    },
+    "off": {
+      "tool": "settings",
+      "args": {
+        "save_attachments": "off"
+      },
+      "result": {
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": false,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        }
+      }
+    },
+    "answered": {
+      "tool": "status",
+      "args": {},
+      "result": {
+        "running": true,
+        "pid": -123,
+        "account": "Nova",
+        "registered": true,
+        "auto_capture_running": false,
+        "readable_room_count": 2,
+        "note": "A room is readable once it has been active this session. Rooms not listed have no key in memory yet.",
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": false,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        },
+        "data_folder": "<TEMP>/data"
+      }
+    },
+    "room_on": {
+      "tool": "settings",
+      "args": {
+        "room": "101",
+        "account": "Nova",
+        "save_attachments": "on"
+      },
+      "result": {
+        "attachments_saved_now": {
+          "saved": 1,
+          "skipped": 0,
+          "gone": 0,
+          "failed": 0
+        },
+        "room": {
+          "name": "Moon Lab",
+          "account": "Nova",
+          "save_attachments": true
+        },
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": false,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        }
+      }
+    },
+    "room_off": {
+      "tool": "settings",
+      "args": {
+        "room": "101",
+        "save_attachments": "off"
+      },
+      "result": {
+        "room": {
+          "name": "Moon Lab",
+          "account": "Nova",
+          "save_attachments": false
+        },
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": false,
+          "attachment_types": [
+            "image",
+            "file"
+          ],
+          "max_attachment_mb": 25
+        }
+      }
+    },
+    "global": {
+      "tool": "settings",
+      "args": {
+        "save_attachments": "yes",
+        "max_attachment_mb": 3,
+        "attachment_types": [
+          "image",
+          "file",
+          "video"
+        ]
+      },
+      "result": {
+        "attachments_saved_now": {},
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": true,
+          "attachment_types": [
+            "image",
+            "file",
+            "video"
+          ],
+          "max_attachment_mb": 3
+        }
+      }
+    },
+    "inherit": {
+      "tool": "settings",
+      "args": {
+        "room": "Lab",
+        "save_attachments": "default"
+      },
+      "result": {
+        "room": {
+          "name": "Moon Lab",
+          "account": "Nova",
+          "save_attachments": null
+        },
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": true,
+          "attachment_types": [
+            "image",
+            "file",
+            "video"
+          ],
+          "max_attachment_mb": 3
+        }
+      }
+    },
+    "types": {
+      "tool": "settings",
+      "args": {
+        "attachment_types": "file, image"
+      },
+      "result": {
+        "attachments_saved_now": {},
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": true,
+          "attachment_types": [
+            "file",
+            "image"
+          ],
+          "max_attachment_mb": 3
+        }
+      }
+    },
+    "usage": {
+      "tool": "usage",
+      "args": {},
+      "result": {
+        "data_folder": "<TEMP>/data",
+        "accounts": {
+          "Nova": {
+            "database_bytes": 49152,
+            "encrypted_files_bytes": 47,
+            "readable_bytes": 0,
+            "attachments_by_kind_year": {
+              "file": {
+                "2024": {
+                  "count": 1,
+                  "bytes": 11
+                }
+              }
+            },
+            "attachments_skipped": 0,
+            "rooms": {
+              "Moon Lab": {
+                "messages": 4,
+                "attachment_bytes": 11
+              },
+              "Moon Dock": {
+                "messages": 1,
+                "attachment_bytes": 0
+              }
+            },
+            "saved_rooms": 3
+          }
+        }
+      }
+    },
+    "plain": {
+      "tool": "settings",
+      "args": {
+        "encrypt_logs": "off"
+      },
+      "result": {
+        "rooms_converted": 3,
+        "settings": {
+          "encrypt_logs": false,
+          "save_attachments": true,
+          "attachment_types": [
+            "file",
+            "image"
+          ],
+          "max_attachment_mb": 3
+        }
+      }
+    },
+    "plain_copy": {
+      "tool": "download_attachment",
+      "args": {
+        "room": "101",
+        "log_id": 3
+      },
+      "result": {
+        "paths": [
+          "<TEMP>/home/Downloads/kakao_media/moon (2).txt"
+        ],
+        "source": "saved copy"
+      }
+    },
+    "encrypted": {
+      "tool": "settings",
+      "args": {
+        "encrypt_logs": "on"
+      },
+      "result": {
+        "rooms_converted": 3,
+        "settings": {
+          "encrypt_logs": true,
+          "save_attachments": true,
+          "attachment_types": [
+            "file",
+            "image"
+          ],
+          "max_attachment_mb": 3
+        }
+      }
+    },
+    "backup_key": {
+      "tool": "backup_key",
+      "args": {
+        "save_path": "<TEMP>",
+        "password": ""
+      },
+      "result": {
+        "file": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk",
+        "password": false,
+        "note": "Whoever has this file can open the saved logs; keep it safe and apart from any copy of them."
+      }
+    },
+    "backup_wrapped": {
+      "tool": "backup_key",
+      "args": {
+        "save_path": "<TEMP>",
+        "password": "<test-password>"
+      },
+      "result": {
+        "file": "<TEMP>/kakaotalk-pc-mcp-key-recovery (2).ktrk",
+        "password": true,
+        "note": "Keep this file and its password; both are needed."
+      }
+    },
+    "already": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk"
+      },
+      "error": {
+        "type": "FileExistsError",
+        "message": "A key already exists; it was not replaced."
+      }
+    },
+    "wrong_password": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery (2).ktrk",
+        "password": "<test-password>"
+      },
+      "error": {
+        "type": "ValueError",
+        "message": "Wrong password for this recovery file."
+      }
+    },
+    "need_login": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "Start KakaoTalk and log in with your own account first; the recovery file restores only for the accounts it was made for."
+      }
+    },
+    "restore_key": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk",
+        "password": ""
+      },
+      "result": {
+        "restored": true,
+        "accounts": [
+          "Nova"
+        ]
+      }
+    },
+    "restore_wrapped": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery (2).ktrk",
+        "password": "<test-password>"
+      },
+      "result": {
+        "restored": true,
+        "accounts": [
+          "Nova"
+        ]
+      }
+    },
+    "offline": {
+      "tool": "read_log",
+      "args": {
+        "room": "101"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 4,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-a",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:00:00"
+          },
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "copy": {
+      "tool": "download_attachment",
+      "args": {
+        "room": "101",
+        "log_id": 3
+      },
+      "result": {
+        "paths": [
+          "<TEMP>/home/Downloads/kakao_media/moon (3).txt"
+        ],
+        "source": "saved copy"
+      }
+    },
+    "export": {
+      "tool": "export_log",
+      "args": {
+        "room": "101"
+      },
+      "result": {
+        "file": "<TEMP>/home/Downloads/kakao_export/Moon Lab/Moon Lab.txt",
+        "messages": 4,
+        "attachments": 1,
+        "account": "Nova"
+      }
+    },
+    "filter": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "keyword": "oRbiT",
+        "sender": "별"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "unix": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "since": "1713142800",
+        "until": "1713142860"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-a",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:00:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "date": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "since": "2024-04-15",
+        "until": "2024-04-16",
+        "limit": 2
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 2,
+        "messages": [
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "minutes": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "since": "2024-04-15 10:01",
+        "until": "2024-04-15 10:02"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 2,
+        "messages": [
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "seconds": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "since": "2024-04-15 10:01:01"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 1,
+        "messages": [
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "bad_date": {
+      "tool": "read_log",
+      "args": {
+        "room": "Lab",
+        "since": "yesterday"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "Unrecognised time 'yesterday'; use YYYY-MM-DD [HH:MM] or unix seconds."
+      }
+    },
+    "same_account": {
+      "tool": "read_log",
+      "args": {
+        "room": "Moon"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "'Moon' matches several tracked rooms; pass account= (and/or a room_id). Matches: Nova / Moon Lab (101); Nova / Moon Dock (102)"
+      }
+    },
+    "wrong_account": {
+      "tool": "restore_key",
+      "args": {
+        "path": "<TEMP>/kakaotalk-pc-mcp-key-recovery.ktrk"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "The logged-in KakaoTalk account is not one this recovery file was made for; nothing was restored."
+      }
+    },
+    "register_b": {
+      "tool": "register_account",
+      "args": {
+        "label": "Nova"
+      },
+      "result": {
+        "account": "Nova(2)",
+        "registered": true
+      }
+    },
+    "track_b": {
+      "tool": "track",
+      "args": {
+        "room": "101",
+        "auto": false
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova(2)",
+        "auto": false,
+        "auto_capture_running": false
+      }
+    },
+    "ambiguous_account": {
+      "tool": "read_log",
+      "args": {
+        "room": "101"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "'101' matches several tracked rooms; pass account= (and/or a room_id). Matches: Nova / Moon Lab (101); Nova(2) / Moon Lab (101)"
+      }
+    },
+    "first": {
+      "tool": "read_log",
+      "args": {
+        "room": "101",
+        "account": "nova"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 4,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-a",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:00:00"
+          },
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": true
+      }
+    },
+    "second": {
+      "tool": "read_log",
+      "args": {
+        "room": "101",
+        "account": "(2)"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova(2)",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 4,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-b",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:00:00"
+          },
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": false,
+        "auto_capture_running": false,
+        "attachments_saved_now": {
+          "saved": 1,
+          "skipped": 0,
+          "gone": 0,
+          "failed": 0
+        }
+      }
+    },
+    "missing_account": {
+      "tool": "read_log",
+      "args": {
+        "room": "101",
+        "account": "missing"
+      },
+      "error": {
+        "type": "RuntimeError",
+        "message": "'101' is not saved for an account named 'missing'."
+      }
+    },
+    "unregister": {
+      "tool": "unregister_account",
+      "args": {},
+      "result": {
+        "account": "Nova(2)",
+        "registered": false
+      }
+    },
+    "hidden": {
+      "tool": "list_tracked",
+      "args": {},
+      "result": [
+        {
+          "account": "Nova",
+          "room_id": "101",
+          "name": "Moon Lab",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 4,
+          "last_captured": "2024-04-15 10:02:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "103",
+          "name": "Silent",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 0,
+          "last_captured": "1970-01-01 09:00:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "102",
+          "name": "Moon Dock",
+          "auto": false,
+          "save_attachments": null,
+          "logged": 1,
+          "last_captured": "2024-04-15 10:00:00"
+        }
+      ]
+    },
+    "again": {
+      "tool": "register_account",
+      "args": {},
+      "result": {
+        "account": "Nova(2)",
+        "registered": true
+      }
+    },
+    "retained": {
+      "tool": "read_log",
+      "args": {
+        "room": "101",
+        "account": "Nova(2)"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova(2)",
+        "last_captured": "2024-04-15 10:02:00",
+        "count": 4,
+        "messages": [
+          {
+            "log_id": 1,
+            "author": "나",
+            "type": 1,
+            "sent_at": 1713142800,
+            "text": "orbit orbit-b",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:00:00"
+          },
+          {
+            "log_id": 2,
+            "author": "별콩",
+            "type": 1,
+            "sent_at": 1713142860,
+            "text": "ORBIT 달",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 3,
+            "author": "별콩",
+            "type": 18,
+            "sent_at": 1713142860,
+            "text": "",
+            "attachment": {
+              "kind": "file",
+              "url": "https://example.invalid/moon",
+              "name": "moon.txt",
+              "size": 11,
+              "sha1": "0672200a13c8a7d3ef5af4590f9cd16b00ed29f1",
+              "saved": true
+            },
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:01:00"
+          },
+          {
+            "log_id": 4,
+            "author": "(알 수 없음)",
+            "type": 1,
+            "sent_at": 1713142920,
+            "text": "landing",
+            "account": "Nova(2)",
+            "sent_at_str": "2024-04-15 10:02:00"
+          }
+        ],
+        "auto": false,
+        "auto_capture_running": false
+      }
+    },
+    "untrack": {
+      "tool": "untrack",
+      "args": {
+        "room": "101",
+        "account": "Nova(2)"
+      },
+      "result": {
+        "room_id": "101",
+        "name": "Moon Lab",
+        "account": "Nova(2)",
+        "removed": true
+      }
+    },
+    "untracked": {
+      "tool": "list_tracked",
+      "args": {},
+      "result": [
+        {
+          "account": "Nova",
+          "room_id": "101",
+          "name": "Moon Lab",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 4,
+          "last_captured": "2024-04-15 10:02:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "103",
+          "name": "Silent",
+          "auto": true,
+          "save_attachments": null,
+          "logged": 0,
+          "last_captured": "1970-01-01 09:00:00"
+        },
+        {
+          "account": "Nova",
+          "room_id": "102",
+          "name": "Moon Dock",
+          "auto": false,
+          "save_attachments": null,
+          "logged": 1,
+          "last_captured": "2024-04-15 10:00:00"
+        }
+      ]
+    }
+  }
+}
