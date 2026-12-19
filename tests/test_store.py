@@ -1,8 +1,10 @@
 import base64
+import hashlib
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from threading import Barrier
 
@@ -327,6 +329,69 @@ def test_released_mirrors(env, store, first):
     assert not april.exists()
     assert march.read_text(encoding="utf-8") == edited
     assert result["files_kept"] == [str(march)]
+
+
+@pytest.mark.parametrize("name, order, newline", [
+    ("2024-04", [1, 0], os.linesep.encode()),
+    ("2024-03", [0], os.linesep.encode()),
+    ("2024-04", [1], os.linesep.encode()),
+    ("2024-04", [0, 1], b"\n"),
+    ("2024-04", [0, 1], b"\r\n"),
+    ("2024-04", [0], b""),
+    ("part", [0, None, 1], b"\r\n"),
+])
+def test_released_jsonl(env, store, name, order, newline):
+    env.acc.set_encryption(False)
+    rows = [msg(1, int(datetime(2024, 4, 1, 0, 10).timestamp())), msg(2)]
+    store._write_batch("101", rows)
+    with store._db(write=True) as con:
+        store._put_room(con, "101", mirrored=len(rows))
+    folder = Path(store.readable) / "Old_101"
+    folder.mkdir(parents=True)
+    path = folder / (name + ".jsonl")
+    lines = [json.dumps(m).encode() for m in rows]
+    data = b"".join((lines[i] if i is not None else b"") + newline for i in order)
+    path.write_bytes(data)
+    store._write_batch("102", [msg(3)])
+    foreign = folder / "2024-05.jsonl"
+    mixed = data + json.dumps(msg(3)).encode() + b"\n"
+    foreign.write_bytes(mixed)
+
+    upgraded = env.acc.store("orbit-a")
+    assert upgraded.room_info("101")["mirrors"] == {
+        name: [path.name, len(data), hashlib.sha256(data).hexdigest()]}
+    if name == "2024-04":
+        upgraded.capture("101", source([msg(4)]))
+        assert [json.loads(line) for line in path.read_bytes().splitlines()] == [
+            *(rows[i] for i in order), msg(4)]
+    result = env.server.settings(encrypt_logs="on")
+    assert not path.exists() and foreign.read_bytes() == mixed
+    assert result["files_kept"] == [str(foreign)]
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_released_attachment(env, store, edited):
+    env.acc.set_encryption(False)
+    m = dict(msg(1), attachment={"kind": "file", "url": URL, "name": "luna.txt"})
+    store.set_room_attachments("101", True)
+    store._write_batch("101", [m])
+    with store._db(write=True) as con:
+        store._put_room(con, "101", mirrored=1)
+    store.fetch_attachments("101", env.engine.fetch_to_file)
+    folder = Path(store._room_dir("101", "101"))
+    (folder / "2024-04.jsonl").write_text(json.dumps(m) + "\n", encoding="utf-8")
+    path = folder / "attachments/2024-04-15_1000_luna.txt"
+    assert path.read_bytes() == FILE
+    if edited:
+        path.write_bytes(b"x" * len(FILE))
+    result = env.server.settings(encrypt_logs="on")
+    assert result["attachments_unconverted"] == int(edited)
+    if edited:
+        assert path.read_bytes() == b"x" * len(FILE) and result["files_kept"] == [str(path)]
+    else:
+        assert not folder.exists()
+        out, = store.export_attachment("101", m, env.root / "export")
+        assert Path(out).read_bytes() == FILE
 
 
 def test_same_month_user_file(env, store):

@@ -994,6 +994,10 @@ class Store:
                     if digest:
                         if rebuild:
                             return record  # this month finished before a later write failed
+                        if record[1]:  # an adopted file may lack its final newline
+                            f.seek(-1, os.SEEK_END)
+                            if f.read(1) != b"\n":
+                                data = b"\n" + data
                         f.seek(0, os.SEEK_END)
                         f.write(data)
                         digest.update(data)
@@ -1034,23 +1038,26 @@ class Store:
         """Released stores recorded only the watermark. Never reconsider a rejected file."""
         with self._db(write=True) as con:
             rid, fmt, info = self._room(con, room_id)
-            wm = info.get("mirrored")
-            if fmt != PLAIN or not wm or "mirrors" in info:
+            if fmt != PLAIN or not info.get("mirrored") or "mirrors" in info:
                 return  # another opener got here first
             mirrors = {}
-            rows = con.execute("SELECT rowid, sent_at, body FROM messages WHERE room=?"
-                               " AND rowid<=? AND fmt=0 ORDER BY sent_at, rowid", (rid, wm))
+            bodies = {body for body, in con.execute(
+                "SELECT body FROM messages WHERE room=? AND fmt=0", (rid,))}
             with contextlib.suppress(OSError):
                 folder = Path(self._room_dir(room_id, info["name"]))
-                for month, data in self._mirror_months(rows):
-                    path = folder / (month + ".jsonl")
+                for path in folder.glob("*.jsonl"):
                     with contextlib.suppress(OSError):
                         if path.is_symlink() or not path.is_file():
                             continue
                         with path.open("rb") as f:
-                            if f.read(len(data) + 1) != data:
-                                continue
-                        mirrors[month] = [path.name, len(data), hashlib.sha256(data).hexdigest()]
+                            digest = hashlib.sha256()
+                            for line in f:
+                                body = line.removesuffix(b"\n").removesuffix(b"\r")
+                                if body and body not in bodies:
+                                    break
+                                digest.update(line)
+                            else:
+                                mirrors[path.stem] = [path.name, f.tell(), digest.hexdigest()]
             self._put_room(con, room_id, mirrors=mirrors)
 
     def mirror(self, room_id):
