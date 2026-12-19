@@ -115,9 +115,9 @@ def safe_name(name, limit=60):
     return (s[:limit].rstrip(". ") or "_")
 
 
-def _display_key(entries, name):
+def _display_key(entries, name, *, ignore_case=False):
     key, n = name, 2
-    while key in entries:
+    while (key.lower() if ignore_case else key) in entries:
         key = f"{name} ({n})"
         n += 1
     return key
@@ -314,30 +314,29 @@ class Accounts:
         return [k for k, e in self._all().items() if e.get("registered")]
 
     def registered_labels(self):
-        """Report keys use the same label as every other tool (released format)."""
         acc = self._all()
-        for key, entry in acc.items():
-            if entry.get("registered"):
-                yield key, self._label(key, acc)
+        for key, label in self._labels(acc).items():
+            if acc[key].get("registered"):
+                yield key, label
 
     def label(self, key):
-        return self._label(key, self._all() if key else {})
-
-    @staticmethod
-    def _label(key, acc):
-        """Number duplicate labels in first-seen order."""
         if not key:
             return "(계정 미상)"
+        acc = self._all()
+        acc.setdefault(key, {})
+        return self._labels(acc)[key]
 
-        def base(k):
-            e = acc.get(k, {})
-            return e.get("label") or e.get("name") or "계정-%s" % k[:6]
-
-        mine = base(key)
-        same = [k for k in acc if base(k) == mine]
-        if key in same and same.index(key) > 0:
-            return "%s(%d)" % (mine, same.index(key) + 1)
-        return mine
+    @staticmethod
+    def _labels(acc):
+        """Keep first-seen numbering even when a literal name looks like a suffix."""
+        labels, counts, used = {}, {}, set()
+        for key, entry in acc.items():
+            base = (entry.get("label") or entry.get("name") or "").strip() or "계정-" + key[:6]
+            n = counts[base] = counts.get(base, 0) + 1
+            name = base if n == 1 else f"{base}({n})"
+            labels[key] = _display_key(used, name, ignore_case=True)
+            used.add(labels[key].lower())
+        return labels
 
     def set_label(self, key, label):
         self._update(key, label=label)
@@ -357,7 +356,7 @@ class Accounts:
                     os.rename(old, os.path.join(root, d))
                 self._write_registry(acc)
         folder = os.path.join(root, d)
-        readable = self._readable_dir(self._label(key, acc), folder)
+        readable = self._readable_dir(self._labels(acc)[key], folder)
         return Store(folder, self.vault, self.settings, readable=readable)
 
     def _readable_dir(self, label, d):
@@ -395,8 +394,13 @@ class Accounts:
         """Check existing stores without opening a Store or creating SQLite sidecars."""
         target = ENC if self.settings()["encrypt_logs"] else PLAIN
         pending, bad_rows = set(), 0
+        root = Path(self.base, "accounts")
+        other = {p for p in root.glob("*") if p.is_dir()}
         for key, entry in self._all().items():
-            folder = Path(self.base, "accounts", entry.get("dir") or key)
+            if not entry.get("registered"):
+                continue
+            folder = root / (entry.get("dir") or key)
+            other.discard(folder)
             if not entry.get("dir") and not folder.is_dir():
                 continue
             db = folder / "store.db"
@@ -421,7 +425,7 @@ class Accounts:
                                "SELECT 1 FROM attachments WHERE state='saved' AND file_fmt!=?",
                                (target, target)).fetchone():
                     pending.add("conversion")
-        return bad_rows, pending
+        return bad_rows, pending, len(other)
 
     def set_encryption(self, on, cache=None, report=None):
         self.set_settings(encrypt_logs=bool(on))
@@ -636,6 +640,31 @@ class Store:
         if written:
             self.mirror(room_id)
         return written
+
+    def watch_pending(self, rooms, initial=False):
+        """Follow insertion order, including late messages and pages saved by other writers."""
+        pending = {}
+        with self._db(write=initial) as con:
+            for rid, fmt, blob in con.execute("SELECT id, fmt, info FROM rooms").fetchall():
+                info = self._unpack(blob, fmt, self._aad("room", rid))
+                room = info["room_id"]
+                if rooms is not None and room not in rooms:
+                    continue
+                if initial and "delivered" not in info:
+                    # First watch starts at the current tail, not the entire archive.
+                    last, = con.execute("SELECT MAX(rowid) FROM messages WHERE room=?", (rid,)).fetchone()
+                    self._put_room(con, room, delivered=last or 0)
+                    continue
+                for pos, key, fmt, body in con.execute(
+                        "SELECT rowid, mkey, fmt, body FROM messages WHERE room=? AND rowid>? "
+                        "ORDER BY rowid", (rid, info.get("delivered", 0))):
+                    msg = self._unpack(body, fmt, self._aad("msg", rid, key))
+                    pending.setdefault(room, []).append((pos, msg))
+        return pending
+
+    def mark_delivered(self, room, pos):
+        with self._db(write=True) as con:
+            self._put_room(con, room, delivered=pos)
 
     def _iter_messages(self, con, rid, since, until):
         q = "SELECT mkey, fmt, body FROM messages WHERE room=?"
@@ -1172,7 +1201,7 @@ class Store:
                 if rid in by_room:
                     info = self._unpack(blob, fmt, self._aad("room", rid))
                     name = info["name"]
-                    rooms[_display_key(rooms, name)] = dict(name=name, **by_room[rid])
+                    rooms[_display_key(rooms, name)] = by_room[rid]
 
         def size_of(path):
             total = 0

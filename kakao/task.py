@@ -8,20 +8,30 @@ TASK = "KakaoTalkSync"
 
 
 def scheduled_capture_on() -> bool:
+    return task_state() is True
+
+
+def task_state() -> bool | None:
+    """Only a confirmed disabled task is False; never refresh an unknown state."""
     try:
         r = subprocess.run(["schtasks", "/query", "/tn", TASK, "/xml"],
                            capture_output=True, timeout=10,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:
-        return False
+        return None
     if r.returncode != 0:
-        return False
-    utf16 = r.stdout.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+        return None
+    raw = r.stdout
+    encoding = "utf-8-sig"
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif b"\0" in raw[:2]:
+        encoding = "utf-16be" if raw[0] == 0 else "utf-16le"
     try:
-        task = ET.fromstring(r.stdout.decode("utf-16" if utf16 else "utf-8-sig"))
+        task = ET.fromstring(raw.decode(encoding))
     except (UnicodeError, ET.ParseError):
-        return False
+        return None
     if task.tag.split("}")[-1] != "Task":
-        return False
+        return None
     enabled = task.findtext("{*}Settings/{*}Enabled", "true")
-    return enabled.strip().lower() in ("true", "1")
+    return {"true": True, "1": True, "false": False, "0": False}.get(enabled.strip().lower())

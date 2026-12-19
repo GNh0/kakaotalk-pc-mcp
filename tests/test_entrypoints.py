@@ -59,6 +59,34 @@ def test_task_query(env, rc, xml, on):
     assert env.commands.call_args.args[0] == ["schtasks", "/query", "/tn", "KakaoTalkSync", "/xml"]
     env.commands.side_effect = subprocess.TimeoutExpired("schtasks", 10)
     assert not task.scheduled_capture_on()
+    assert task.task_state() is None
+
+
+def test_task_korean_without_bom(env):
+    from kakao import task
+
+    xml = '<Task><Description>별빛</Description><Settings><Enabled>true</Enabled></Settings></Task>'
+    env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode("utf-16le"))
+    assert task.scheduled_capture_on()
+
+
+@pytest.mark.parametrize("failure", ["query", "disable", "verify"])
+def test_task_refresh_failure(env, failure):
+    disabled = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+
+    def run(args, **kwargs):
+        if "/xml" in args:
+            if failure == "query":
+                return subprocess.CompletedProcess(args, 1, b"")
+            enabled = failure == "verify" and env.commands.call_count > 1
+            return subprocess.CompletedProcess(args, 0, b"<Task/>" if enabled else disabled)
+        return subprocess.CompletedProcess(args, int(failure == "disable" and "/disable" in args), "", "")
+
+    env.commands.side_effect = run
+    result = env.install._refresh_task()
+    assert "failed" in result and "kept disabled" not in result
+    if failure == "query":
+        assert all("/query" in call.args[0] for call in env.commands.call_args_list)
 
 
 @pytest.mark.parametrize("header", [
@@ -83,6 +111,40 @@ def test_codex_header_in_value(env):
     keep = 'note = """\n[mcp_servers.kakaotalk]\n"""\n'
     own = '[ mcp_servers . "kakaotalk" ] # server\nargs = [\n["x"]\n]\n'
     assert env.install._codex_strip(keep + own) == keep
+
+
+@pytest.mark.parametrize("parent", ["[mcp_servers]\n", ""])
+def test_codex_dotted_registration(env, capsys, parent):
+    inst = env.install
+    config = Path(inst.CODEX)
+    assert config.is_relative_to(env.home)
+    config.parent.mkdir()
+    prefix = "" if parent else "mcp_servers."
+    keep = '# [mcp_servers.kakaotalk]\n' + parent + prefix + 'other.command = "keep"\n'
+    own = prefix + 'kakaotalk.command = "old"\n' + prefix + f'"kakaotalk".args = [\n"{inst.SERVER}"\n]\n'
+    config.write_text((keep + own).rstrip(), encoding="utf-8")
+    assert "removed" in inst._codex_add(True)
+    assert tomllib.loads(config.read_text(encoding="utf-8")) == tomllib.loads(keep)
+    assert "registered" not in inst._status()
+    config.write_text(keep.split("\n", 1)[1] + own, encoding="utf-8")
+    assert "registered" in inst._status()
+    inst.main(["doctor"])
+    assert "OK   Codex MCP" in capsys.readouterr().out
+    assert "registered" in inst._codex_add(False)
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["kakaotalk"] == {
+        "command": inst.PY, "args": [inst.SERVER]}
+
+
+def test_codex_refuses_incomplete_removal(env):
+    inst = env.install
+    config = Path(inst.CODEX)
+    assert config.is_relative_to(env.home)
+    config.parent.mkdir()
+    original = '[mcp_servers.kakaotalk]\ncommand = "old"'
+    config.write_text(original, encoding="utf-8")
+    env.mp.setattr(inst, "_codex_strip", lambda text: text)
+    assert "NOT changed" in inst._codex_add(True)
+    assert config.read_text(encoding="utf-8") == original
 
 
 @pytest.mark.parametrize("other", ["other = 1", "other = "])
@@ -177,6 +239,21 @@ def test_doctor_no_conversion(env, store, capsys):
     assert code == 1 and "migration" in out and "conversion" in out
 
 
+def test_doctor_skips_unregistered(env, store, capsys):
+    user(env)
+    env.acc.set_registered("orbit-b")
+    env.acc.set_label("orbit-b", "Frost")
+    other = env.acc.store("orbit-b")
+    other.track("102", "Snow")
+    env.acc.set_registered("orbit-b", False)
+    env.acc.set_encryption(False)
+    assert env.install.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "scheduled capture (KakaoTalkSync): unknown" in out
+    assert "1 unregistered" in out and "pending conversion" not in out
+    assert not any(s in out for s in ("Frost", "Snow", "orbit-b", Path(other.base).name))
+
+
 def test_doctor_store_checks(env, store, capsys):
     user(env)
     with store._db() as reader:
@@ -212,22 +289,27 @@ def test_task_settings(env, encoding, enabled):
            '</TimeTrigger></Triggers><Settings><Enabled>%s</Enabled></Settings></Task>'
            % str(enabled).lower())
     env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode(encoding))
-    env.install._refresh_task()
-    assert ("/disable" in env.commands.call_args.args[0]) is not enabled
+    result = env.install._refresh_task()
+    assert ("kept disabled" in result) is not enabled
+    assert any("/disable" in c.args[0] for c in env.commands.call_args_list) is not enabled
+    assert "/xml" in env.commands.call_args.args[0]
 
 
 def test_install_task_commands_and_disabled_refresh(env, capsys):
-    env.commands.return_value = subprocess.CompletedProcess([], 0, b"<Enabled>false</Enabled>")
+    env.commands.return_value = subprocess.CompletedProcess([], 0, b"<Task/>")
     assert env.install.main(["sync-on"]) == 0
-    create = env.commands.call_args.args[0]
+    create = env.commands.call_args_list[0].args[0]
     assert create[:9] == ["schtasks", "/create", "/tn", "KakaoTalkSync",
                           "/sc", "minute", "/mo", "3", "/tr"]
     assert 'sync_cli.py" --quiet --log "' in create[9]
     assert str(env.data / "sync.log") in create[9]
     assert env.install.main(["sync-off"]) == 0
     assert env.commands.call_args.args[0] == ["schtasks", "/delete", "/tn", "KakaoTalkSync", "/f"]
+    xml = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+    env.commands.return_value = subprocess.CompletedProcess([], 0, xml)
     assert env.install.main(["add"]) == 0
-    assert env.commands.call_args.args[0] == ["schtasks", "/change", "/tn", "KakaoTalkSync", "/disable"]
+    assert env.commands.call_args_list[-2].args[0] == [
+        "schtasks", "/change", "/tn", "KakaoTalkSync", "/disable"]
     assert "kept disabled" in capsys.readouterr().out
 
 
@@ -296,6 +378,48 @@ def test_watcher_partial_capture(env, store, capsys):
     assert store.log_count("101") == 1002
     assert [e["log_id"] for e in events if e["event"] == "message"] == list(range(1, 1002))
     assert [e["reason"] for e in events if e["event"] == "unreadable"] == ["busy"]
+
+
+def test_watcher_sync_first(env, store, capsys):
+    chat = user(env)
+    env.server.register_account("Nova")
+    env.server.track("101")
+
+    def run(*steps):
+        ticks = iter(steps)
+        env.mp.setattr(env.watcher, "time", SimpleNamespace(sleep=lambda _: next(ticks)()))
+        with pytest.raises(StopIteration):
+            env.watcher.main([])
+        events = map(json.loads, capsys.readouterr().out.splitlines())
+        return [e["log_id"] for e in events if e["event"] == "message"]
+
+    def sync():
+        os.utime(chat / "chatLogs_101.edb-wal", (START + 180,) * 2)
+        assert env.server.sync()["synced"][0]["new"] == 4
+
+    assert run(sync, lambda: None) == [1, 2, 3, 4]
+    store.capture("101", lambda *_: [dict(log_id=5, sent_at=START + 120)])
+    assert run(lambda: None) == [5]
+    assert run(lambda: None) == []
+
+
+def test_watcher_resume_after_output_error(env, store, capsys):
+    emit = env.watcher._emit
+
+    def interrupted(event, out_file):
+        if event.get("log_id") == 3:
+            raise OSError("output failed")
+        emit(event, out_file)
+
+    with env.mp.context() as mp:
+        mp.setattr(env.watcher, "_emit", interrupted)
+        with pytest.raises(OSError, match="output failed"):
+            watch_cycles(env, capsys, 1)
+    capsys.readouterr()
+    with pytest.raises(StopIteration):
+        env.watcher.main(["--interval", "1"])
+    events = map(json.loads, capsys.readouterr().out.splitlines())
+    assert [e["log_id"] for e in events if e["event"] == "message"] == [3, 4]
 
 
 def test_watcher_backoff(env, capsys):

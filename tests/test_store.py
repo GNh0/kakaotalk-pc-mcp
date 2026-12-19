@@ -479,6 +479,33 @@ def test_unnamed_account_keys(env):
     assert "aurora-orbit-7" not in json.dumps([accounts, saved], ensure_ascii=False)
 
 
+def test_account_name_roundtrip(env):
+    for i, label in enumerate(("Luna", "Luna", "Luna(2)", "luna")):
+        key = f"orbit-{i}"
+        env.acc.set_registered(key)
+        env.acc.set_label(key, label)
+        env.acc.store(key).track("101", "Moon")
+    labels = list(env.server.usage()["accounts"])
+    assert env.server._account_keys("Luna(2)") == ["orbit-1"]
+    assert env.server._account_keys("Luna(2) (2)") == ["orbit-2"]
+    assert [env.server._account_keys(label) for label in labels] == [[f"orbit-{i}"] for i in range(4)]
+    assert [r["account"] for r in env.server.list_tracked()] == labels
+    for label in labels:
+        assert env.server.read_log("101", account=label)["account"] == label
+
+
+def test_released_statistics(env, store):
+    env.acc.set_label("orbit-a", "Luna")
+    store.track("101", "Moon")
+    store.capture("101", source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
+    stats = env.server.usage()["accounts"]["Luna"]
+    assert set(stats) == {"database_bytes", "encrypted_files_bytes", "readable_bytes",
+                          "attachments_by_kind_year", "attachments_skipped", "rooms", "saved_rooms"}
+    assert stats["rooms"] == {"Moon": {"messages": 1, "attachment_bytes": 0}}
+    saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
+    assert saved == {"Luna / Moon": dict(saved=1, skipped=0, gone=0, failed=0)}
+
+
 def test_duplicate_names(env, store):
     for key, label in [("orbit-a", "Luna"), ("orbit-b", "Luna"), ("orbit-c", "Luna(2)")]:
         env.acc.set_registered(key)
@@ -489,13 +516,13 @@ def test_duplicate_names(env, store):
             st.capture(room, source([dict(msg(1), attachment={"kind": "file", "url": URL})]))
     accounts = env.server.usage()["accounts"]
     assert list(accounts) == ["Luna", "Luna(2)", "Luna(2) (2)"]
-    assert accounts["Luna"]["name"] == "Luna"
     rooms = accounts["Luna"]["rooms"]
-    assert rooms["Moon"]["name"] == rooms["Moon (2)"]["name"] == "Moon"
+    assert list(rooms) == ["Moon", "Moon (2)"]
+    assert rooms["Moon"] == rooms["Moon (2)"] == {"messages": 1, "attachment_bytes": 0}
     saved = env.server.settings(save_attachments="on")["attachments_saved_now"]
     assert list(saved) == ["Luna / Moon", "Luna / Moon (2)", "Luna(2) / Moon",
-                           "Luna(2) / Moon (2)", "Luna(2) / Moon (3)", "Luna(2) / Moon (4)"]
-    assert saved["Luna / Moon (2)"]["account"] == "Luna"
+                           "Luna(2) / Moon (2)", "Luna(2) (2) / Moon", "Luna(2) (2) / Moon (2)"]
+    assert all(sum(stats.values()) == 1 for stats in saved.values())
 
 
 def test_wider_policy(env, store):
