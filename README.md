@@ -16,9 +16,8 @@ The installer can also add a small skill that guides the AI.
 
 - Windows, Python 3.11+ with SQLite support for `sqlite3.Connection.deserialize`,
   and the dependencies in `requirements.txt`.
-  The current server imports `mcp.server.fastmcp` (present in MCP SDK 1.30,
-  absent in 2.4). A successful `doctor` package check alone does not verify
-  this import.
+  The server runs on MCP SDK 1.30+ (`mcp.server.fastmcp`) and 2.x
+  (`mcp.server.mcpserver`); `requirements.txt` pins `mcp>=1.30,<3`.
 - For **live reads**, run KakaoTalk for Windows (v26.x) and log in with a
   registered account. A room normally becomes readable after you open it or
   receive a message in it this session. Saved logs can be read with the app
@@ -76,8 +75,9 @@ or [Korean setup guide](설치방법.md).
 | `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional log key recovery; only a verified match can replace a nonworking key |
 
 For a one-time look without saving a log, use the live room, search or
-new-message tools. The first live memory scan takes about 15 to 30 seconds; later calls reuse it and
-return in well under a second until a room without a key becomes active.
+new-message tools. The first live memory scan takes about 10 to 30 seconds.
+Later calls reuse it and return in under a second; one new scan runs when a room
+whose key was missing becomes active (at most every 30 seconds) or is read directly.
 For a saved copy, `read_log` checks tracked rooms across registered accounts.
 If no room matches, it adds an on-demand room under the current registered
 login **only when account is omitted**. With an explicit account it requires
