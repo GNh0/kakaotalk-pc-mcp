@@ -227,7 +227,7 @@ class Vault:
             return unwrap(blob[len(RECOVERY_MAGIC):], RECOVERY_MAGIC), None
         raise ValueError("Not a recovery file.")
 
-    def restore(self, master: bytes, checks=(), registry=None):
+    def restore(self, master: bytes, checks=(), registry=None, legacy=None):
         """Replace only a nonworking key, with proof from the saved data."""
         def matches(v):
             for check in checks:
@@ -238,6 +238,8 @@ class Vault:
                     yield True
                 except (InvalidTag, ValueError):
                     yield False
+            if legacy:
+                yield legacy(v)
 
         replace = self.exists()
         if replace:
@@ -248,7 +250,7 @@ class Vault:
                 current._use(_dpapi(protected, False))
             except (OSError, ValueError):
                 pass  # a different Windows installation
-            if (not checks and registry is None) or (current._aes and any(matches(current))):
+            if (not checks and registry is None and not legacy) or (current._aes and any(matches(current))):
                 raise FileExistsError("A key already exists; it was not replaced.")
         recovered = Vault(self.key_path)
         recovered._use(master)
