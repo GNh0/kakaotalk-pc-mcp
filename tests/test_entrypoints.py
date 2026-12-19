@@ -96,7 +96,7 @@ def test_task_korean_oem_codepage(env, enabled):
     assert task.task_state() is (enabled == "true")
 
 
-@pytest.mark.parametrize("failure", ["query", "disable", "verify"])
+@pytest.mark.parametrize("failure", ["query", "change", "verify"])
 def test_task_refresh_failure(env, failure):
     disabled = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
 
@@ -106,11 +106,14 @@ def test_task_refresh_failure(env, failure):
                 return subprocess.CompletedProcess(args, 1, b"")
             enabled = failure == "verify" and env.commands.call_count > 1
             return subprocess.CompletedProcess(args, 0, b"<Task/>" if enabled else disabled)
-        return subprocess.CompletedProcess(args, int(failure == "disable" and "/disable" in args), "", "")
+        return subprocess.CompletedProcess(args, int(failure == "change" and "/change" in args), "", "")
 
     env.commands.side_effect = run
     result = env.install._refresh_task()
     assert "failed" in result and "kept disabled" not in result
+    # A refresh never re-makes, enables or disables the task.
+    assert not any({"/create", "/disable", "/enable", "/delete"} & set(c.args[0])
+                   for c in env.commands.call_args_list)
     if failure == "query":
         assert all("/query" in call.args[0] for call in env.commands.call_args_list)
 
@@ -317,8 +320,11 @@ def test_task_settings(env, encoding, enabled):
     env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode(encoding))
     result = env.install._refresh_task()
     assert ("kept disabled" in result) is not enabled
-    assert any("/disable" in c.args[0] for c in env.commands.call_args_list) is not enabled
-    assert "/xml" in env.commands.call_args.args[0]
+    commands = [c.args[0] for c in env.commands.call_args_list]
+    change = [c for c in commands if "/change" in c]
+    assert len(change) == 1 and change[0][:5] == ["schtasks", "/change", "/tn", "KakaoTalkSync", "/tr"]
+    assert not any({"/create", "/disable", "/enable"} & set(c) for c in commands)
+    assert "/xml" in commands[-1]
 
 
 def test_install_task_commands_and_disabled_refresh(env, capsys):
@@ -334,8 +340,9 @@ def test_install_task_commands_and_disabled_refresh(env, capsys):
     xml = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
     env.commands.return_value = subprocess.CompletedProcess([], 0, xml)
     assert env.install.main(["add"]) == 0
-    assert env.commands.call_args_list[-2].args[0] == [
-        "schtasks", "/change", "/tn", "KakaoTalkSync", "/disable"]
+    change = env.commands.call_args_list[-2].args[0]
+    assert change[:5] == ["schtasks", "/change", "/tn", "KakaoTalkSync", "/tr"]
+    assert 'sync_cli.py" --quiet --log "' in change[5]
     assert "kept disabled" in capsys.readouterr().out
 
 

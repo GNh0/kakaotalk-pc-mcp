@@ -43,7 +43,8 @@ python install.py sync-off
 Install dependencies first with `python -m pip install -r requirements.txt`.
 `add` updates existing host configs and installs the `kakaotalk` skill
 where the host's skills parent folder exists. These checks are independent.
-It also refreshes an existing scheduled task, preserving its disabled state.
+It also points an existing scheduled task at this folder; only the command
+changes, so its enabled state, schedule and other settings stay as they are.
 Use `python install.py doctor` to check paths, skill files and data access.
 Fully restart open AI apps, then check the MCP tools in a new session.
 

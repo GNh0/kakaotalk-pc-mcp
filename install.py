@@ -207,42 +207,47 @@ def _skill(remove):
     return "\n".join(lines)
 
 
-def _sync_task(remove, enabled=True):
+def _task_command():
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pyw):
+        pyw = sys.executable
+    log = os.path.join(paths.data_dir(), "sync.log")
+    return '"%s" "%s" --quiet --log "%s"' % (pyw, os.path.join(HERE, "sync_cli.py"), log), log
+
+
+def _sync_task(remove):
     import subprocess
     if remove:
         r = subprocess.run(["schtasks", "/delete", "/tn", TASK, "/f"],
                            capture_output=True, text=True)
         return "%s: %s" % (TASK, "removed" if r.returncode == 0 else "not present")
-    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.isfile(pyw):
-        pyw = sys.executable
-    cli = os.path.join(HERE, "sync_cli.py")
-    log = os.path.join(paths.data_dir(), "sync.log")
-    tr = '"%s" "%s" --quiet --log "%s"' % (pyw, cli, log)
+    tr, log = _task_command()
     r = subprocess.run(["schtasks", "/create", "/tn", TASK, "/sc", "minute",
                         "/mo", "3", "/tr", tr, "/f"],
                        capture_output=True, text=True)
     if r.returncode != 0:
         return "%s: failed (%s)" % (TASK, (r.stderr or r.stdout).strip())
-    if not enabled:
-        r = subprocess.run(["schtasks", "/change", "/tn", TASK, "/disable"],
-                           capture_output=True)
-        if r.returncode:
-            return "%s: disable failed; task may be enabled" % TASK
-    if task_state() is not enabled:
+    if task_state() is not True:
         return "%s: verification failed; check the task's enabled state" % TASK
-    if not enabled:
-        return "%s: refreshed (kept disabled)" % TASK
     return "%s: every 3 minutes while you are logged in; log %s" % (TASK, log)
 
 
 def _refresh_task():
-    """An existing task is re-made so it points at this folder and the
-    current data folder; a task the user disabled stays disabled."""
+    """Point an existing task at this folder and the current data folder.
+    Only the action changes: the task is never re-made, so its enabled state,
+    triggers and other settings the user chose stay as they are."""
+    import subprocess
     enabled = task_state()
     if enabled is None:
         return "%s: not found or query failed; not changed" % TASK
-    return _sync_task(False, enabled)
+    tr, log = _task_command()
+    r = subprocess.run(["schtasks", "/change", "/tn", TASK, "/tr", tr],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return "%s: update failed (%s); not changed" % (TASK, (r.stderr or r.stdout).strip())
+    if task_state() is not enabled:
+        return "%s: verification failed; check the task's enabled state" % TASK
+    return "%s: refreshed (%s); log %s" % (TASK, "enabled" if enabled else "kept disabled", log)
 
 
 def _status():
