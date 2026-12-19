@@ -72,7 +72,7 @@ or [Korean setup guide](설치방법.md).
 | `export_log(room, save_dir="", account="")` | export readable TXT and any saved attachments |
 | `settings(encrypt_logs="", save_attachments="", attachment_types="", max_attachment_mb=0, room="", account="")` | show or change global settings; for a room only attachment saving applies (on/off/default). Global types accept a list or comma/space-separated names |
 | `usage()` | disk use by account, room and attachment type/year |
-| `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional recovery file for the log key; restoration never replaces an existing key |
+| `backup_key(save_path, password="")` / `restore_key(path, password="")` | optional log key recovery; only a verified match can replace a nonworking key |
 
 For a one-time look without saving a log, use the live room, search or
 new-message tools. The first live memory scan takes about 30 seconds.
@@ -86,8 +86,8 @@ Continuous recording needs a separate choice for the room (`track` with
 `auto=True`). This does not start the scheduled task. Enable that separately
 with `sync-on` only if wanted. Auto rooms do not refresh on `read_log`; use
 `sync` to request a capture now. The first capture starts with up to 1,000
-recent messages. Later captures page forward with overlap. Gaps are possible,
-for example if too many messages share one timestamp. Each account has a
+recent messages. Later captures overlap and page by time and log ID,
+including messages in the same second. Each account has a
 separate SQLite database with WAL and short write transactions.
 
 ## Watcher (automatic new-message feed)
@@ -163,8 +163,8 @@ readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachme
 - **Plain:** the database keeps readable rows and each room has monthly
   `.jsonl` files and saved attachments with readable, timestamped names.
   Mode changes convert existing account stores and resume on reopening.
-  Re-encryption attempts to remove managed readable folders, not independent
-  downloads, exports, watcher output or old backups.
+  Re-encryption removes managed copies, not other files. Check `files_kept`
+  for remaining readable files and `attachments_unconverted` for pending copies.
 - **Attachments:** decide whether to keep copies when prompted. The setup
   question appears at most once per server process while unanswered.
   Recommended: images and files up to 25 MB each, videos off. Links expire
@@ -179,8 +179,7 @@ readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachme
 
 Read-only refers to KakaoTalk: no sending or marking messages read. The AI
 host receives plaintext results; check its data policy. Fetching attachments
-uses network requests. Live queries use temporary plaintext SQLite files
-that the server attempts to remove after use.
+uses network requests. Live queries open decrypted SQLite images in memory.
 
 Removing the integration or unregistering an account does not erase logs.
 If you want to erase them, stop capture and close the clients before

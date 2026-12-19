@@ -10,6 +10,7 @@ import json
 import os
 import struct
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -60,15 +61,14 @@ def _derive(master, label):
                 info=b"kakaotalk-pc-mcp/" + label).derive(master)
 
 
-def _write_new(path, data):
-    """Create `path` with `data`; never replaces an existing file."""
+def _write_key(path, data, replace=False):
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "wb") as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
     try:
-        os.rename(tmp, path)
+        (os.replace if replace else os.rename)(tmp, path)
     except FileExistsError:
         os.remove(tmp)
         raise
@@ -87,7 +87,7 @@ class Vault:
         """Make a new key. Callers must first make sure no encrypted data
         exists (see Accounts)."""
         try:
-            _write_new(self.key_path, _dpapi(os.urandom(32), True))
+            _write_key(self.key_path, _dpapi(os.urandom(32), True))
         except FileExistsError:
             pass                      # another process made it first: use theirs
         self._aes = None
@@ -222,10 +222,33 @@ class Vault:
             return unwrap(blob[len(RECOVERY_MAGIC):], RECOVERY_MAGIC), None
         raise ValueError("Not a recovery file.")
 
-    def restore(self, master: bytes):
-        """Install a recovered master key (only when none is present)."""
-        if self.exists():
-            raise FileExistsError("A key already exists; it was not replaced.")
-        _write_new(self.key_path, _dpapi(master, True))
+    def restore(self, master: bytes, checks=(), registry=None):
+        """Replace only a nonworking key, with proof from the saved data."""
+        def matches(v):
+            for check in checks:
+                yield v.check_value() == check
+            if registry is not None:
+                try:
+                    v.open(registry, b"accounts")
+                    yield True
+                except (InvalidTag, ValueError):
+                    yield False
+
+        replace = self.exists()
+        if replace:
+            current = Vault(self.key_path)  # ignore any cached key
+            with open(self.key_path, "rb") as f:
+                protected = f.read()
+            try:
+                current._use(_dpapi(protected, False))
+            except (OSError, ValueError):
+                pass  # a different Windows installation
+            if (not checks and registry is None) or (current._aes and any(matches(current))):
+                raise FileExistsError("A key already exists; it was not replaced.")
+        recovered = Vault(self.key_path)
+        recovered._use(master)
+        if not all(matches(recovered)):
+            raise KeyMissing("This recovery file does not match the saved chats.")
+        _write_key(self.key_path, _dpapi(master, True), replace)
         self._aes = None
         return self.load()

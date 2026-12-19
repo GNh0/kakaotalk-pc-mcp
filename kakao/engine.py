@@ -229,33 +229,20 @@ def decrypt_image(edb_path, key):
 
 
 import contextlib
-import tempfile
 
 
 @contextlib.contextmanager
 def open_decrypted(edb_path, key):
-    """Context manager yielding a sqlite3 connection over the decrypted *.edb.
-
-    The plaintext is written to a private temp file only for the lifetime of
-    the query and deleted immediately afterwards.
-    """
+    """Open the merged image without leaving a plaintext database on disk."""
     img = decrypt_image(edb_path, key)
-    fd, tmp = tempfile.mkstemp(suffix=".sqlite", prefix="kktmp_")
-    os.close(fd)
-    try:
-        with open(tmp, "wb") as f:
-            f.write(img)
-        con = sqlite3.connect(tmp)
+    if img[18:20] == b"\x02\x02":  # deserialize cannot open WAL mode
+        img = img[:18] + b"\x01\x01" + img[20:]
+    with contextlib.closing(sqlite3.connect(":memory:")) as con:
+        con.deserialize(img)
+        del img
+        con.execute("PRAGMA temp_store=MEMORY")
         con.row_factory = sqlite3.Row
-        try:
-            yield con
-        finally:
-            con.close()
-    finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        yield con
 
 
 # text / name helpers
@@ -499,7 +486,10 @@ class KakaoSession:
         q = ("SELECT logId, authorId, type, sendAt, message, attachement "
              "FROM chatLogs")
         args = []
-        if since is not None:
+        if isinstance(since, tuple):
+            q += " WHERE (sendAt, logId) > (?, ?)"
+            args.extend(since)
+        elif since is not None:
             q += " WHERE sendAt > ?"
             args.append(int(since))
         q += " ORDER BY sendAt %s, logId %s LIMIT ?" % (

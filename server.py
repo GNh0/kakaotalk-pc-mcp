@@ -326,12 +326,11 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
              attachment_types: str | list[str] = "", max_attachment_mb: int = 0,
              room: str = "", account: str = "") -> dict:
     """Show or change settings only on user request or answer. Omit to keep values.
-    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts all logs and files
-    (on, the default: only this Windows user can open them; off: a readable database, monthly
-    JSONL files and files under their own names). save_attachments turns attachment copies
-    on or off and can fetch older media now. With room (a saved room's ID or part of its name,
-    optional account) only save_attachments applies, to that room; 'default' follows the
-    general setting.
+    Flags accept on/off, yes/no, true/false or 1/0. encrypt_logs converts logs and saved files
+    (on by default; off: readable database, monthly JSONL and named files). Check files_kept
+    and attachments_unconverted. save_attachments can fetch older media now.
+    With room (saved ID or partial name, optional account), only save_attachments applies
+    to that room; 'default' follows the general setting.
     Globally, attachment_types accepts image, file, video as an array or comma/space list.
     Positive max_attachment_mb skips larger files."""
     out = {}
@@ -371,6 +370,10 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
     stores = {}
     if enc is not None and enc != _ACC.settings()["encrypt_logs"]:
         out["rooms_converted"] = _ACC.set_encryption(enc, stores)
+        out["attachments_unconverted"] = sum(st.unconverted for st in stores.values())
+        kept = [f for st in stores.values() for f in st.files_kept]
+        if kept:
+            out["files_kept"] = kept
     if _ACC.settings().get("save_attachments") and change:
         # links expire: save what is still available right away
         saved = {}
@@ -380,7 +383,7 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
             for rid, name in st.watchlist().items():
                 r = _save_attachments(st, rid)
                 if r:
-                    saved["%s / %s" % (label, name)] = r
+                    saved["%s / %s" % (key, rid)] = dict(account=label, name=name, **r)
         out["attachments_saved_now"] = saved
     out["settings"] = _ACC.settings()
     return out
@@ -392,7 +395,7 @@ def usage() -> dict:
     Active logs stay; migration backups expire after 14 days."""
     out = {"data_folder": _ACC.base, "accounts": {}}
     for key in _ACC.registered():
-        out["accounts"][_ACC.label(key)] = _ACC.store(key).usage()
+        out["accounts"][key] = dict(name=_ACC.label(key), **_ACC.store(key).usage())
     return out
 
 
@@ -417,10 +420,9 @@ def backup_key(save_path: str, password: str = "") -> dict:
 
 @mcp.tool()
 def restore_key(path: str, password: str = "") -> dict:
-    """Restore the log key from a recovery file made by backup_key, after the data folder was
-    copied back (new Windows install or another PC). Pass password when the file has one. When
-    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list
-    need no login. Refuses when a key already exists."""
+    """Restore the log key after copying back the data folder. Supply the file's password if set.
+    If it lists accounts, log in to one of them. Only a verified recovery file can replace
+    a key that cannot open the saved data."""
     with open(path, "rb") as f:
         master, accounts = _ACC.vault.read_recovery(f.read(), password)
     if accounts:
@@ -429,7 +431,7 @@ def restore_key(path: str, password: str = "") -> dict:
             raise RuntimeError("Log in to KakaoTalk with your account listed in the file.")
         if os.path.basename(os.path.normpath(ud)) not in accounts:
             raise RuntimeError("Nothing restored. Log in with an account listed in this file.")
-    _ACC.vault.restore(master)
+    _ACC.restore_key(master)
     return {"restored": True, "accounts": [_ACC.label(k) for k in _ACC.registered()]}
 
 
