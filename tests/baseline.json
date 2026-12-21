@@ -11,7 +11,7 @@
     "tools": [
       {
         "name": "status",
-        "description": "Check app, account, registration, scheduled capture and readable room count.\n    setup_pending means the user hasn't answered yet; for a registered account status\n    then always carries setup_question (other tools carry it once per server start).",
+        "description": "Check app, account, registration, scheduled capture and readable room count.\nsetup_pending means the user hasn't answered yet; for a registered account status\nthen always carries setup_question (other tools carry it once per server start).",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -19,7 +19,7 @@
       },
       {
         "name": "register_account",
-        "description": "Enable reading and logging only after the user confirms the logged-in account is theirs.\n    Optional label overrides the profile nickname when known.",
+        "description": "Enable reading and logging only after the user confirms the logged-in account is theirs.\nOptional label overrides the profile nickname when known.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -82,7 +82,7 @@
       },
       {
         "name": "search_room",
-        "description": "Search the last 2,000 messages in room (ID or partial name) by keyword in text and/or sender\n    in display name, ignoring case. Return latest hits (limit 1-300).",
+        "description": "Search the last 2,000 messages in room (ID or partial name) by keyword in text and/or sender\nin display name, ignoring case. Return latest hits (limit 1-300).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -109,7 +109,7 @@
       },
       {
         "name": "new_messages",
-        "description": "Poll after since (Unix seconds) in room (ID or partial name) or all readable rooms.\n    Return up to 200 newest per room with activity. Report skipped rooms as failed, not empty.",
+        "description": "Poll after since (Unix seconds) in room (ID or partial name) or all readable rooms.\nReturn up to 200 newest per room with activity. Report skipped rooms as failed, not empty.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -128,7 +128,7 @@
       },
       {
         "name": "download_attachment",
-        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n    (default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\n    read_room or read_log. Uses a saved copy when there is one (works after the link expired\n    and with KakaoTalk closed). Otherwise downloads the message's live link, found among the\n    logged-in account's latest 2,000 messages, while the link is valid, up to 200 MB per file.\n    With account, only that account's saved copies are used, and the live link only when that\n    account is the one logged in. Returns the saved paths.",
+        "description": "Save a message's image, video or file unencrypted under a readable name in save_dir\n(default Downloads/kakao_media). room is an ID or part of the name; log_id comes from\nread_room or read_log. Uses a saved copy when there is one (works after the link expired\nand with KakaoTalk closed). Otherwise downloads the message's live link, found among the\nlogged-in account's latest 2,000 messages, while the link is valid, up to 200 MB per file.\nWith account, only that account's saved copies are used, and the live link only when that\naccount is the one logged in. Returns the saved paths.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -155,7 +155,7 @@
       },
       {
         "name": "settings",
-        "description": "Show or change settings only on user request or answer. Omit to keep values.\n    Flags: on/off, yes/no, true/false or 1/0. encrypt_logs converts registered accounts\n    (on by default: this Windows user only; off: readable database, monthly JSONL and named\n    attachments). Old-data backups stay as they are. Report files_kept, mirror_redirects,\n    attachments_unconverted and other_accounts_unconverted.\n    save_attachments turns attachment copies on or off and can fetch older media now. With room\n    (a saved room's ID or part of its name, optional account) only save_attachments applies, to\n    that room; 'default' follows the general setting.\n    Globally, attachment_types accepts image, file, video as an array or comma/space list.\n    Positive max_attachment_mb skips larger files.",
+        "description": "Show or change settings only on user request or answer. Omit to keep values.\nFlags: on/off, yes/no, true/false or 1/0. encrypt_logs converts registered accounts\n(on by default: this Windows user only; off: readable database, monthly JSONL and named\nattachments). Old-data backups stay as they are. Report files_kept, mirror_redirects,\nattachments_unconverted and other_accounts_unconverted.\nsave_attachments turns attachment copies on or off and can fetch older media now. With room\n(a saved room's ID or part of its name, optional account) only save_attachments applies, to\nthat room; 'default' follows the general setting.\nGlobally, attachment_types accepts image, file, video as an array or comma/space list.\nPositive max_attachment_mb skips larger files.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -198,7 +198,7 @@
       },
       {
         "name": "usage",
-        "description": "Show disk use by account, room and attachment type/year. Limit future copies via settings.\n    Only fully encrypted migration backups expire after 14 days.",
+        "description": "Show disk use by account, room and attachment type/year. Limit future copies via settings.\nOnly fully encrypted migration backups expire after 14 days.",
         "inputSchema": {
           "type": "object",
           "properties": {}
@@ -206,7 +206,7 @@
       },
       {
         "name": "backup_key",
-        "description": "Write a recovery file for the log key, only when the user chose one. Ask where to keep it\n    (save_path, a file or folder) away from any copy of the logs. Without password the file\n    itself opens the logs; a password needs 8 or more characters and passes through this chat.",
+        "description": "Write a recovery file for the log key, only when the user chose one. Ask where to keep it\n(save_path, a file or folder) away from any copy of the logs. Without password the file\nitself opens the logs; a password needs 8 or more characters and passes through this chat.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -225,7 +225,7 @@
       },
       {
         "name": "restore_key",
-        "description": "Restore the log key from a recovery file made by backup_key, after the data folder was\n    copied back (new Windows install or another PC). Pass password when the file has one. When\n    the file lists accounts, one of them must be logged in to KakaoTalk; files without a list\n    need no login. A key that opens the saved logs is never replaced; a key that cannot open\n    them is replaced only by a recovery file that does.",
+        "description": "Restore the log key from a recovery file made by backup_key, after the data folder was\ncopied back (new Windows install or another PC). Pass password when the file has one. When\nthe file lists accounts, one of them must be logged in to KakaoTalk; files without a list\nneed no login. A key that opens the saved logs is never replaced; a key that cannot open\nthem is replaced only by a recovery file that does.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -244,7 +244,7 @@
       },
       {
         "name": "export_log",
-        "description": "When the user asks for a plain copy, write a saved room (ID or part of the name, optional\n    account) as an unencrypted text file plus its saved attachments to save_dir (default\n    Downloads/kakao_export/<room>).",
+        "description": "When the user asks for a plain copy, write a saved room (ID or part of the name, optional\naccount) as an unencrypted text file plus its saved attachments to save_dir (default\nDownloads/kakao_export/<room>).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -267,7 +267,7 @@
       },
       {
         "name": "track",
-        "description": "Save a room (ID or part of the name, also one not readable now) for the logged-in account.\n    auto=True records it from now on; use it only when the user wants that. auto=False keeps it\n    captured on demand only. auto_capture_running is true only if confirmed enabled.\n    Run python install.py sync-on in the project folder only with the user's consent.",
+        "description": "Save a room (ID or part of the name, also one not readable now) for the logged-in account.\nauto=True records it from now on; use it only when the user wants that. auto=False keeps it\ncaptured on demand only. auto_capture_running is true only if confirmed enabled; when it is\nfalse nothing records the room in the background (read_log and sync still capture on call):\ntell the user and ask once whether to turn it on with python install.py sync-on in the\nproject folder. Run it only with their yes.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -313,7 +313,7 @@
       },
       {
         "name": "sync",
-        "description": "Append new messages for the current registered account. Empty rooms means all tracked rooms;\n    commas and whitespace split IDs or partial names. Use IDs for spaced names. Report skips.",
+        "description": "Append new messages for the current registered account. Empty rooms means all tracked rooms;\ncommas and whitespace split IDs or partial names. Use IDs for spaced names. Report skips.",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -326,7 +326,7 @@
       },
       {
         "name": "read_log",
-        "description": "Read a room's saved log: the latest matching messages, oldest first (limit 1-1,000).\n    room is an ID or part of the name. With account (its label, exact or partial) only rooms\n    already saved for that account match. Without it, a room not saved yet is saved on demand\n    for the logged-in registered account (newly_saved: true). Rooms not recorded automatically\n    capture their new messages now when their account is logged in; auto rooms are kept fresh\n    by the scheduled task. last_captured tells how fresh the log is. saved: true on an\n    attachment means a local copy exists; up to 100 messages with pending attachments are\n    fetched per call.\n    keyword and sender match text and name substrings ignoring case. Use local YYYY-MM-DD\n    [HH:MM[:SS]] or Unix seconds for since (inclusive) and until (exclusive).",
+        "description": "Read a room's saved log: the latest matching messages, oldest first (limit 1-1,000).\nroom is an ID or part of the name. With account (its label, exact or partial) only rooms\nalready saved for that account match. Without it, a room not saved yet is saved on demand\nfor the logged-in registered account (newly_saved: true). New messages are captured now when\nthe room's account is logged in, unless the room is auto and the scheduled task keeps it\nfresh. last_captured tells how fresh the log is. saved: true on an\nattachment means a local copy exists; up to 100 messages with pending attachments are\nfetched per call.\nkeyword and sender match text and name substrings ignoring case. Use local YYYY-MM-DD\n[HH:MM[:SS]] or Unix seconds for since (inclusive) and until (exclusive).",
         "inputSchema": {
           "type": "object",
           "properties": {
@@ -1272,7 +1272,8 @@
             "sent_at_str": "2024-04-15 10:02:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "copy": {
@@ -1324,7 +1325,8 @@
             "sent_at_str": "2024-04-15 10:01:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "unix": {
@@ -1351,7 +1353,8 @@
             "sent_at_str": "2024-04-15 10:00:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "date": {
@@ -1396,7 +1399,8 @@
             "sent_at_str": "2024-04-15 10:02:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "minutes": {
@@ -1440,7 +1444,8 @@
             "sent_at_str": "2024-04-15 10:01:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "seconds": {
@@ -1466,7 +1471,8 @@
             "sent_at_str": "2024-04-15 10:02:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "bad_date": {
@@ -1592,7 +1598,8 @@
             "sent_at_str": "2024-04-15 10:02:00"
           }
         ],
-        "auto": true
+        "auto": true,
+        "auto_capture_running": false
       }
     },
     "second": {

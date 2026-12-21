@@ -146,8 +146,6 @@ class KeyScanner:
                 off = int(i) * SCAN_ALIGN
                 cands.add(b[off:off + 32])
         self._cands = list(cands)
-        self._arr = (np.frombuffer(b"".join(self._cands), dtype=np.uint8)
-                     .reshape(len(self._cands), 32)) if self._cands else np.empty((0, 32), np.uint8)
 
     def find_keys(self, targets):
         """targets: {room_id: edb_path}.  Returns {room_id: 32-byte key}.
@@ -354,31 +352,33 @@ class KakaoSession:
     def names(self):
         if self._names is not None:
             return self._names
-        self._names = {}
+        names = {}
         path = os.path.join(self.user_dir, "TalkUserDB.edb")
         key = self.key_for("TalkUserDB", path) if os.path.exists(path) else None
-        if key:
-            try:
-                with open_decrypted(path, key) as con:
-                    for r in con.execute(
-                            "SELECT userId, nickName, friendNickName FROM talkUser"):
-                        nm = (to_text(r["friendNickName"]).strip()
-                              or to_text(r["nickName"]).strip())
-                        if nm:
-                            self._names[r["userId"]] = nm
-            except Exception:
-                pass
-        return self._names
+        if not key:
+            return names              # not cached: the key may load later
+        try:
+            with open_decrypted(path, key) as con:
+                for r in con.execute(
+                        "SELECT userId, nickName, friendNickName FROM talkUser"):
+                    nm = (to_text(r["friendNickName"]).strip()
+                          or to_text(r["nickName"]).strip())
+                    if nm:
+                        names[r["userId"]] = nm
+        except Exception:
+            pass
+        self._names = names
+        return names
 
     @_locked
     def rooms(self):
         if self._rooms is not None:
             return self._rooms
-        self._rooms = {}
+        rooms = {}
         path = os.path.join(self.chat_dir, "chatListInfo.edb")
         key = self.key_for("chatListInfo", path) if os.path.exists(path) else None
         if not key:
-            return self._rooms
+            return rooms              # not cached: the key may load later
         try:
             with open_decrypted(path, key) as con:
                 members = {}
@@ -387,7 +387,7 @@ class KakaoSession:
                 for r in con.execute(
                         "SELECT chatId, type, chatRoomTitle, useCustomChatRoomTitle, "
                         "directChatMemberId, lastUpdatedAt FROM chatRoomList"):
-                    self._rooms[r["chatId"]] = {
+                    rooms[r["chatId"]] = {
                         "type": r["type"],
                         "title": to_text(r["chatRoomTitle"]).strip(),
                         "custom_title": bool(r["useCustomChatRoomTitle"]),
@@ -397,7 +397,8 @@ class KakaoSession:
                     }
         except Exception:
             pass
-        return self._rooms
+        self._rooms = rooms               # published whole, never half filled
+        return rooms
 
     @_locked
     def own_user_id(self):
@@ -478,6 +479,7 @@ class KakaoSession:
         files = self.list_chatlog_files()
         if not refresh and self._unknown_room_active_since_scan(files):
             refresh = True
+        if refresh:
             self._rooms = None     # new rooms may also have new titles
         targets = dict(files)
         tu = os.path.join(self.user_dir, "TalkUserDB.edb")

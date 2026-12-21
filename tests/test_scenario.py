@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import inspect
 import json
 import sys
 from datetime import datetime
@@ -22,6 +23,10 @@ def test_all_tools_against_snapshot():
         tools = runner.run(tool_list(env.server))
         calls = scenario(env)
         assert {v["tool"] for v in calls.values()} == {t["name"] for t in tools["tools"]}
+        # Python 3.13+ strips docstring indentation; compare descriptions without it.
+        for listed in (tools["tools"], expected["tools/list"]["tools"]):
+            for tool in listed:
+                tool["description"] = inspect.cleandoc(tool["description"])
         if "resultType" in tools:
             assert tools == expected["tools/list"]
         else:

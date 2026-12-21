@@ -11,8 +11,7 @@ def scheduled_capture_on() -> bool:
     return task_state() is True
 
 
-def task_state() -> bool | None:
-    """Only a confirmed disabled task is False; never refresh an unknown state."""
+def _query():
     try:
         r = subprocess.run(["schtasks", "/query", "/tn", TASK, "/xml"],
                            capture_output=True, timeout=10,
@@ -22,9 +21,24 @@ def task_state() -> bool | None:
     if r.returncode != 0:
         return None
     task = _parse(r.stdout)
+    if task is None or task.tag.split("}")[-1] != "Task":
+        return None
+    return task
+
+
+def task_action() -> str | None:
+    """The task's command and arguments as one string, or None if unknown."""
+    task = _query()
     if task is None:
         return None
-    if task.tag.split("}")[-1] != "Task":
+    return " ".join(task.findtext("{*}Actions/{*}Exec/" + f, "").strip()
+                    for f in ("{*}Command", "{*}Arguments"))
+
+
+def task_state() -> bool | None:
+    """Only a confirmed disabled task is False; never refresh an unknown state."""
+    task = _query()
+    if task is None:
         return None
     enabled = task.findtext("{*}Settings/{*}Enabled", "true")
     return {"true": True, "1": True, "false": False, "0": False}.get(enabled.strip().lower())
@@ -32,8 +46,8 @@ def task_state() -> bool | None:
 
 def _parse(raw):
     """Piped schtasks output is UTF-16 or, on Korean Windows, often the OEM
-    code page (cp949). Only the Enabled flag matters, so undecodable bytes in
-    paths or names are replaced rather than failing the whole read."""
+    code page (cp949). Undecodable bytes are replaced as a last resort, so a
+    path with such bytes may not compare equal and is reported as not matching."""
     if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         tries = ["utf-16"]
     elif b"\0" in raw[:2]:

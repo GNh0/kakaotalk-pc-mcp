@@ -2,7 +2,7 @@ import base64
 import hashlib
 import json
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -358,6 +358,13 @@ def test_released_jsonl(env, store, name, order, newline):
     foreign.write_bytes(mixed)
 
     upgraded = env.acc.store("orbit-a")
+    if name == "part":
+        # Released versions wrote <YYYY-MM>.jsonl only: any other name is the user's.
+        assert upgraded.room_info("101")["mirrors"] == {}
+        result = env.server.settings(encrypt_logs="on")
+        assert path.read_bytes() == data and foreign.read_bytes() == mixed
+        assert sorted(result["files_kept"]) == sorted([str(path), str(foreign)])
+        return
     assert upgraded.room_info("101")["mirrors"] == {
         name: [path.name, len(data), hashlib.sha256(data).hexdigest()]}
     if name == "2024-04":
@@ -787,3 +794,160 @@ def test_wider_policy(env, store):
     assert store.fetch_attachments("101", get, limit=1)["saved"] == 1
     env.acc.set_settings(max_attachment_mb=2)
     assert store.fetch_attachments("101", get)["saved"] == 2
+
+
+def test_watch_skips_damaged_row(store):
+    store.capture("101", source([msg(1)]))
+    assert store.watch_pending(None) == {}          # first sight starts at the tail
+    store.capture("101", source([msg(1), msg(2), msg(3)]))
+    with store._db(write=True) as con:
+        con.execute("UPDATE messages SET body=x'00' WHERE rowid=(SELECT MAX(rowid) - 1 "
+                    "FROM messages)")
+    rows = store.watch_pending(None)["101"]
+    assert [m and m["log_id"] for _, m in rows] == [None, 3]
+    store.mark_delivered("101", rows[-1][0])
+    assert store.watch_pending(None) == {}
+
+
+def test_delivered_never_moves_back(store):
+    store.capture("101", source([msg(1), msg(2)]))
+    store.watch_pending(None)
+    store.capture("101", source([msg(1), msg(2), msg(3), msg(4)]))
+    rows = store.watch_pending(None)["101"]
+    store.mark_delivered("101", rows[-1][0])
+    store.mark_delivered("101", rows[0][0])        # a slower watcher finishing late
+    assert store.watch_pending(None) == {}
+
+
+def test_room_saved_elsewhere_starts_at_tail(store):
+    store.capture("101", source([msg(1)]))
+    store.watch_pending(None)
+    store.capture("102", source([msg(i) for i in range(10, 20)]))   # e.g. read_log on demand
+    assert store.watch_pending(None) == {}
+    store.capture("102", source([msg(i) for i in range(10, 21)]))
+    assert [m["log_id"] for _, m in store.watch_pending(None)["102"]] == [20]
+
+
+def test_resumed_auto_starts_at_tail(store):
+    store.track("101", "Moon", auto=True)
+    store.capture("101", source([msg(1)]))
+    store.watch_pending({"101"})
+    store.track("101", "Moon", auto=False)
+    store.capture("101", source([msg(1), msg(2), msg(3)]))      # saved while not auto
+    store.track("101", "Moon", auto=True)
+    assert store.watch_pending({"101"}) == {}
+
+
+def test_encrypting_leaves_no_plain_text_in_the_file(env, store):
+    env.acc.set_encryption(False)
+    secret = "plain-orbit-secret"
+    rows = [dict(msg(i), text="%s %d" % (secret, i)) for i in range(300)]
+    store.capture("101", source(rows))
+    env.acc.set_encryption(True)
+    raw = b"".join(p.read_bytes() for p in Path(store.base).glob("store.db*"))
+    assert secret.encode() not in raw
+    assert [m["text"] for m in env.acc.store("orbit-a").read_log("101", limit=1000)] == \
+        [m["text"] for m in rows]
+
+
+def test_opposite_switches_do_not_interleave(env, store):
+    """A switch that read its target first must not finish after the opposite one."""
+    store.capture("101", source([msg(1), msg(2)]))
+    store.track("101", "Moon")
+    started, release = Barrier(2), Barrier(2)
+    real = env.store.Store._convert_room
+
+    def slow(self, rid, target):
+        if target == env.store.PLAIN:
+            started.wait(5)
+            release.wait(5)
+        return real(self, rid, target)
+
+    env.mp.setattr(env.store.Store, "_convert_room", slow)
+    with ThreadPoolExecutor(2) as pool:
+        to_plain = pool.submit(env.acc.set_encryption, False)
+        started.wait(5)
+        to_enc = pool.submit(env.acc.set_encryption, True)
+        wait([to_enc], timeout=2)          # unguarded, the opposite switch finishes first
+        release.wait(5)
+        to_plain.result(10)
+        to_enc.result(10)
+    assert env.acc.settings()["encrypt_logs"] is True
+    with store._db() as con:
+        assert {f for f, in con.execute("SELECT fmt FROM messages")} == {env.store.ENC}
+        assert {f for f, in con.execute("SELECT fmt FROM rooms")} == {env.store.ENC}
+
+
+def _plain_bytes(store, needle):
+    return needle.encode() in b"".join(p.read_bytes() for p in Path(store.base).glob("store.db*"))
+
+
+@pytest.mark.parametrize("rooms_too", [True, False])
+def test_scrub_covers_sealed_quarantine(env, store, rooms_too):
+    if rooms_too:
+        env.acc.set_encryption(False)
+    store.capture("101", source([msg(1)]))
+    with store._db(write=True) as con:     # e.g. left plain by an interrupted older version
+        con.execute("INSERT INTO quarantine(source, raw, at) VALUES('x', ?, 0)",
+                    (b"quarantined-plain-orbit " * 400,))   # spills to overflow pages
+    if rooms_too:
+        env.acc.set_encryption(True)
+    else:
+        env.acc.store("orbit-a")           # only the quarantine row needs sealing
+    assert not _plain_bytes(store, "quarantined-plain-orbit")
+
+
+def test_scrub_flag_commits_with_the_rows(env, store):
+    """A kill right after the last room converts must still scrub on the next open."""
+    env.acc.set_encryption(False)
+    store.capture("101", source([dict(msg(i), text="kill-window-orbit %d" % i) for i in range(50)]))
+    env.mp.setattr(env.store.Store, "_scrub", lambda self: None)
+    env.acc.set_encryption(True)
+    env.mp.undo()
+    with store._db() as con:
+        assert con.execute("SELECT v FROM meta WHERE k='scrub'").fetchone() == ("1",)
+    env.acc.store("orbit-a")
+    assert not _plain_bytes(store, "kill-window-orbit")
+
+
+def test_scrub_waits_for_a_complete_checkpoint(env, store):
+    env.acc.set_encryption(False)
+    store.capture("101", source([dict(msg(i), text="busy-reader-orbit %d" % i) for i in range(50)]))
+    reader = store._connect()
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+        env.acc.set_encryption(True)
+        with store._db() as con:
+            assert con.execute("SELECT v FROM meta WHERE k='scrub'").fetchone() == ("2",)
+    finally:
+        reader.close()
+    env.acc.store("orbit-a")
+    with store._db() as con:
+        assert not con.execute("SELECT 1 FROM meta WHERE k='scrub'").fetchone()
+    assert not _plain_bytes(store, "busy-reader-orbit")
+
+
+def test_open_does_not_wait_for_another_switch(env, store):
+    import msvcrt
+    store.capture("101", source([msg(1)]))
+    with open(env.acc._convert, "a+") as f:          # held as if by another process
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            assert env.acc.store("orbit-a").read_log("101") == [msg(1)]
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def test_empty_auto_room_first_capture_is_history(store):
+    """Tracked before anything is saved: old messages in the first capture are not new."""
+    import time
+    store.track("101", "Moon", auto=True)
+    assert store.watch_pending({"101"}) == {}
+    store.capture("101", source([msg(i) for i in range(10)]))        # dated 2024
+    assert store.watch_pending({"101"}) == {}
+    now = int(time.time())
+    store.capture("101", source([msg(i) for i in range(10)] + [msg(10, now)]))
+    assert [m["log_id"] for _, m in store.watch_pending({"101"})["101"]] == [10]

@@ -48,6 +48,12 @@ def test_migrate_once(env, copy):
     assert env.paths.legacy_leftovers() == str(src)
 
 
+def action(install, where=None):
+    path = where or str(Path(install.HERE) / "sync_cli.py")
+    return ('<Actions><Exec><Command>"pythonw.exe"</Command><Arguments>"%s" --quiet'
+            '</Arguments></Exec></Actions>' % path)
+
+
 @pytest.mark.parametrize("rc,xml,on", [(0, b"<Task/>", True),
                                       (0, b"<Enabled> FALSE </Enabled>", False),
                                       (1, b"", False)])
@@ -98,14 +104,16 @@ def test_task_korean_oem_codepage(env, enabled):
 
 @pytest.mark.parametrize("failure", ["query", "change", "verify"])
 def test_task_refresh_failure(env, failure):
-    disabled = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+    disabled = ("<Task><Settings><Enabled>false</Enabled></Settings>%s</Task>"
+                % action(env.install)).encode()
 
     def run(args, **kwargs):
         if "/xml" in args:
             if failure == "query":
                 return subprocess.CompletedProcess(args, 1, b"")
             enabled = failure == "verify" and env.commands.call_count > 1
-            return subprocess.CompletedProcess(args, 0, b"<Task/>" if enabled else disabled)
+            on = ("<Task>%s</Task>" % action(env.install)).encode()
+            return subprocess.CompletedProcess(args, 0, on if enabled else disabled)
         return subprocess.CompletedProcess(args, int(failure == "change" and "/change" in args), "", "")
 
     env.commands.side_effect = run
@@ -212,7 +220,7 @@ def test_install_hosts_and_doctor(env, capsys):
     assert inst.main(["status"]) == 0
     assert capsys.readouterr().out.count("registered") == 3
     expected = {"other": {"args": ["keep"]},
-                "kakaotalk": {"command": inst.PY, "args": [inst.SERVER]}}
+                "kakaotalk": {"command": inst.PY, "args": [inst.SERVER], "env": {"X": "y"}}}
     assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"] == expected
     assert all(p.read_bytes() == Path(inst.SKILL_SRC).read_bytes() for p in skills)
     assert inst.main(["doctor"]) == 1
@@ -288,8 +296,8 @@ def test_doctor_store_checks(env, store, capsys):
     with store._db() as reader:
         reader.execute("SELECT count(*) FROM rooms").fetchone()
         store.track("101")
-        assert env.install.main(["doctor"]) == 1
-        assert "WAL" in capsys.readouterr().out
+        assert env.install.main(["doctor"]) == 0       # pending WAL is not a problem
+        assert "INFO logs not verified now" in capsys.readouterr().out
     logs = Path(store.base) / "logs"
     logs.mkdir()
     (logs / "101.jsonl").write_bytes(b"broken")
@@ -315,8 +323,8 @@ def test_doctor_leftover_backup(env, store, capsys):
 @pytest.mark.parametrize("enabled", [True, False])
 def test_task_settings(env, encoding, enabled):
     xml = ('<Task xmlns="urn:example"><Triggers><TimeTrigger><Enabled>false</Enabled>'
-           '</TimeTrigger></Triggers><Settings><Enabled>%s</Enabled></Settings></Task>'
-           % str(enabled).lower())
+           '</TimeTrigger></Triggers><Settings><Enabled>%s</Enabled></Settings>%s</Task>'
+           % (str(enabled).lower(), action(env.install)))
     env.commands.return_value = subprocess.CompletedProcess([], 0, xml.encode(encoding))
     result = env.install._refresh_task()
     assert ("kept disabled" in result) is not enabled
@@ -337,10 +345,11 @@ def test_install_task_commands_and_disabled_refresh(env, capsys):
     assert str(env.data / "sync.log") in create[9]
     assert env.install.main(["sync-off"]) == 0
     assert env.commands.call_args.args[0] == ["schtasks", "/delete", "/tn", "KakaoTalkSync", "/f"]
-    xml = b"<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+    xml = ("<Task><Settings><Enabled>false</Enabled></Settings>%s</Task>"
+           % action(env.install)).encode()
     env.commands.return_value = subprocess.CompletedProcess([], 0, xml)
     assert env.install.main(["add"]) == 0
-    change = env.commands.call_args_list[-2].args[0]
+    change = [c.args[0] for c in env.commands.call_args_list if "/change" in c.args[0]][-1]
     assert change[:5] == ["schtasks", "/change", "/tn", "KakaoTalkSync", "/tr"]
     assert 'sync_cli.py" --quiet --log "' in change[5]
     assert "kept disabled" in capsys.readouterr().out
@@ -382,7 +391,23 @@ def test_watcher_out_help(env, capsys):
         assert word in help_text
 
 
+def fixture_messages_are_new(env):
+    """The fixture's messages are dated 2024: start watching just before them."""
+    import time as real
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        @staticmethod
+        def time():
+            return START - 3600
+
+    env.mp.setattr(env.store, "time", Clock())
+
+
 def watch_cycles(env, capsys, count, interval=1, changes=(1,)):
+    fixture_messages_are_new(env)
     chat = user(env)
     env.server.register_account("Nova")
     env.server.track("101")
@@ -414,6 +439,7 @@ def test_watcher_partial_capture(env, store, capsys):
 
 
 def test_watcher_sync_first(env, store, capsys):
+    fixture_messages_are_new(env)
     chat = user(env)
     env.server.register_account("Nova")
     env.server.track("101")
@@ -492,3 +518,94 @@ def test_watcher_one_cycle(env, capsys, retry):
     assert [e["log_id"] for e in events[1:] if e["event"] == "message"] == [1, 2, 3, 4]
     assert all(e["account"] == "Nova" for e in events)
     assert env.acc.store("orbit-a").read_log("101")[2]["attachment"]["saved"]
+
+
+def test_task_refresh_checks_the_command(env, capsys):
+    """A change that left the old command in place is a failure, and doctor flags it."""
+    user(env)
+    stale = ("<Task><Settings><Enabled>true</Enabled></Settings>%s</Task>"
+             % action(env.install, r"D:\old\sync_cli.py")).encode()
+    env.commands.return_value = subprocess.CompletedProcess([], 0, stale)
+    assert "update failed" in env.install._refresh_task()
+    assert env.install.main(["add"]) == 1
+    capsys.readouterr()
+    env.install.main(["doctor"])
+    assert "FAIL scheduled capture runs this folder's sync_cli.py" in capsys.readouterr().out
+    good = ("<Task><Settings><Enabled>true</Enabled></Settings>%s</Task>"
+            % action(env.install)).encode()
+    env.commands.return_value = subprocess.CompletedProcess([], 0, good)
+    env.install.main(["doctor"])
+    assert "OK   scheduled capture runs this folder's sync_cli.py" in capsys.readouterr().out
+
+
+def test_json_host_keeps_user_options(env):
+    inst = env.install
+    path = Path(inst.CLAUDE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"mcpServers": {"kakaotalk": {
+        "command": "old", "args": ["old"], "env": {"KAKAOTALK_MCP_DATA": "D:/k"},
+        "disabled": True}}}), encoding="utf-8")
+    inst._json_add(inst.CLAUDE, False)
+    assert json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["kakaotalk"] == {
+        "command": inst.PY, "args": [inst.SERVER], "env": {"KAKAOTALK_MCP_DATA": "D:/k"},
+        "disabled": True}
+
+
+def test_codex_keeps_user_options(env):
+    inst = env.install
+    config = Path(inst.CODEX)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('[mcp_servers.kakaotalk]\ncommand = "old"\nargs = ["old"]\n'
+                      'enabled = false\nenv = { KAKAOTALK_MCP_DATA = "D:\\\\k" }\n',
+                      encoding="utf-8")
+    assert inst._codex_add(False) == "config.toml: registered"
+    import tomllib
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["mcp_servers"]["kakaotalk"] == {
+        "command": inst.PY, "args": [inst.SERVER], "enabled": False,
+        "env": {"KAKAOTALK_MCP_DATA": "D:\\k"}}
+
+
+def test_auto_room_reads_fresh_when_task_is_off(env):
+    """Without the scheduled task nothing records auto rooms, so read_log captures."""
+    user(env)
+    env.server.register_account("Nova")
+    out = env.server.track("101", auto=True)
+    assert out["auto"] and out["auto_capture_running"] is False
+    log = env.server.read_log("101")
+    assert log["count"] == 4 and log["auto_capture_running"] is False
+
+
+def test_settings_blank_room_is_global(env):
+    user(env)
+    env.server.register_account("Nova")
+    with pytest.raises(RuntimeError):
+        env.server.settings(save_attachments="default", room=" ")
+    assert env.acc.settings()["save_attachments"] in (None, True, False)
+
+
+def test_unregistered_during_sync_stops(env, capsys):
+    user(env)
+    env.server.register_account("Nova")
+    env.server.track("101")
+    env.server.track("102")
+    real = env.acc.store("orbit-a").capture.__func__
+
+    def capture(self, rid, fetch, *a, **k):
+        env.acc.set_registered("orbit-a", False)        # revoked after the first room
+        return real(self, rid, fetch, *a, **k)
+
+    env.mp.setattr(env.store.Store, "capture", capture)
+    env.cli.main([])
+    assert "stopped: account unregistered" in capsys.readouterr().out
+    env.acc.set_registered("orbit-a", True)
+    assert env.acc.store("orbit-a").log_count("102") == 0
+
+
+def test_session_caches_only_loaded_names(env):
+    user(env)
+    s = env.engine.KakaoSession(env.pid)
+    real, loaded = s.key_for, []
+    s.key_for = lambda *a, **k: real(*a, **k) if loaded else None
+    assert s.names() == {} and s.rooms() == {}       # keys not in memory yet
+    loaded.append(True)
+    assert s.names() and s.rooms()                   # not stuck on the empty result

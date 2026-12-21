@@ -88,9 +88,7 @@ def _fmt_time(ts):
 def _resolve_room(s, query):
     # Retry once: a previously unreadable room may have become active.
     for refresh in (False, True):
-        if refresh:
-            s._rooms = None          # also reload room titles
-        rooms = s.readable_rooms(refresh=refresh)
+        rooms = s.readable_rooms(refresh=refresh)   # a refresh also reloads titles
         hits = matches(query, ((r["room_id"], r["name"]) for r in rooms))
         if len(hits) == 1:
             return hits[0][0]
@@ -353,8 +351,9 @@ def settings(encrypt_logs: str = "", save_attachments: str = "",
     Globally, attachment_types accepts image, file, video as an array or comma/space list.
     Positive max_attachment_mb skips larger files."""
     out = {}
+    room = room.strip()
     att = _flag(save_attachments, "save_attachments", allow_default=bool(room))
-    if room.strip():
+    if room:
         hit = _one_tracked(room, account)
         if not hit:
             raise RuntimeError("No saved match for '%s'. Check list_tracked."
@@ -527,8 +526,10 @@ def _one_tracked(query, account="", stores=None):
 def track(room: str, auto: bool = True) -> dict:
     """Save a room (ID or part of the name, also one not readable now) for the logged-in account.
     auto=True records it from now on; use it only when the user wants that. auto=False keeps it
-    captured on demand only. auto_capture_running is true only if confirmed enabled.
-    Run python install.py sync-on in the project folder only with the user's consent."""
+    captured on demand only. auto_capture_running is true only if confirmed enabled; when it is
+    false nothing records the room in the background (read_log and sync still capture on call):
+    tell the user and ask once whether to turn it on with python install.py sync-on in the
+    project folder. Run it only with their yes."""
     s = _get_session()
     rid, name = _resolve_any(s, room)
     _ACC.store(s.account).track(rid, name, auto=auto)
@@ -620,9 +621,9 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
     """Read a room's saved log: the latest matching messages, oldest first (limit 1-1,000).
     room is an ID or part of the name. With account (its label, exact or partial) only rooms
     already saved for that account match. Without it, a room not saved yet is saved on demand
-    for the logged-in registered account (newly_saved: true). Rooms not recorded automatically
-    capture their new messages now when their account is logged in; auto rooms are kept fresh
-    by the scheduled task. last_captured tells how fresh the log is. saved: true on an
+    for the logged-in registered account (newly_saved: true). New messages are captured now when
+    the room's account is logged in, unless the room is auto and the scheduled task keeps it
+    fresh. last_captured tells how fresh the log is. saved: true on an
     attachment means a local copy exists; up to 100 messages with pending attachments are
     fetched per call.
     keyword and sender match text and name substrings ignoring case. Use local YYYY-MM-DD
@@ -642,7 +643,8 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
         st = _ACC.store(key, stores)
         st.track(rid, name, auto=False)
         newly = True
-    if not st.is_auto(rid) and engine.find_kakao_pid() is not None:
+    running = scheduled_capture_on()
+    if (not running or not st.is_auto(rid)) and engine.find_kakao_pid() is not None:
         try:
             s = _get_session()
             if s.account == key:           # capture only through the same account
@@ -655,8 +657,7 @@ def read_log(room: str, limit: int = 50, account: str = "", keyword: str = "",
     msgs = st.read_log(rid, limit=max(1, min(int(limit), 1000)), match=match, since=t0, until=t1)
     out = _response(rid, name, key, msgs, last_captured=_fmt_time(st.last_sent_at(rid)))
     out["auto"] = st.is_auto(rid)
-    if not out["auto"]:
-        out["auto_capture_running"] = scheduled_capture_on()
+    out["auto_capture_running"] = running
     if newly:
         out["newly_saved"] = True
     if saved:

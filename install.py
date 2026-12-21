@@ -28,6 +28,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -38,7 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from kakao import paths
-from kakao.task import TASK, task_state
+from kakao.task import TASK, task_action, task_state
 
 PY = sys.executable.replace("\\", "/")
 SERVER = os.path.join(HERE, "server.py").replace("\\", "/")
@@ -69,7 +70,9 @@ def _json_add(path, remove):
             return "%s: not present" % os.path.basename(path)
         servers.pop(NAME)
     else:
-        servers[NAME] = {"command": PY, "args": [SERVER]}
+        entry = servers.get(NAME) if isinstance(servers.get(NAME), dict) else {}
+        # Keep the user's env, disabled flag and other options; only the path changes.
+        servers[NAME] = {**entry, "command": PY, "args": [SERVER]}
     _backup(path)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -77,10 +80,28 @@ def _json_add(path, remove):
 
 
 # TOML host (Codex)
-def _codex_block():
-    return ('[mcp_servers.%s]\n'
-            'command = "%s"\n'
-            'args = ["%s"]\n' % (NAME, PY, SERVER))
+def _toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[%s]" % ", ".join(_toml_value(x) for x in v)
+    if isinstance(v, dict):
+        return "{ %s }" % ", ".join("%s = %s" % (json.dumps(k), _toml_value(x))
+                                    for k, x in v.items())
+    raise ValueError("unsupported value %r" % (v,))
+
+
+def _codex_block(extra=None):
+    """Our table; extra keeps the user's other keys (env, enabled, ...)."""
+    lines = ['[mcp_servers.%s]' % NAME, 'command = "%s"' % PY, 'args = ["%s"]' % SERVER]
+    lines += ["%s = %s" % (k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k),
+                           _toml_value(v))
+              for k, v in (extra or {}).items() if k not in ("command", "args")]
+    return "\n".join(lines) + "\n"
 
 
 def _codex_strip(text):
@@ -140,7 +161,8 @@ def _codex_add(remove):
             return "config.toml: not present"
         new = _codex_strip(text).rstrip() + "\n"
         if not remove:
-            new += "\n" + _codex_block()
+            mine = old.get(NAME)
+            new += "\n" + _codex_block(mine if isinstance(mine, dict) else None)
         after = tomllib.loads(new)
     except (ImportError, ValueError) as e:
         return "config.toml: NOT changed (cannot verify TOML: %s)" % e
@@ -215,6 +237,11 @@ def _task_command():
     return '"%s" "%s" --quiet --log "%s"' % (pyw, os.path.join(HERE, "sync_cli.py"), log), log
 
 
+def _task_points_here():
+    action = (task_action() or "").replace("\\", "/").lower()
+    return os.path.join(HERE, "sync_cli.py").replace("\\", "/").lower() in action
+
+
 def _sync_task(remove):
     import subprocess
     if remove:
@@ -245,6 +272,8 @@ def _refresh_task():
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
         return "%s: update failed (%s); not changed" % (TASK, (r.stderr or r.stdout).strip())
+    if not _task_points_here():
+        return "%s: update failed (the task still runs another command)" % TASK
     if task_state() is not enabled:
         return "%s: verification failed; check the task's enabled state" % TASK
     return "%s: refreshed (%s); log %s" % (TASK, "enabled" if enabled else "kept disabled", log)
@@ -371,7 +400,9 @@ def _doctor():
             if skipped:
                 print("INFO %d unregistered account store(s) skipped" % skipped)
             if "WAL" in pending:
-                line(False, "unverified logs (active WAL)", "close capture clients and retry")
+                # Not a problem: the next capture or tool call merges it into store.db.
+                print("INFO logs not verified now: recent writes are still in store.db-wal; "
+                      "run doctor again after the next capture")
                 pending.remove("WAL")
             elif "store setup" not in pending:
                 line(True, "registered accounts' saved logs open with this Windows user's key")
@@ -385,9 +416,13 @@ def _doctor():
                  "key with the restore_key tool and its recovery file" % e)
     except Exception as e:
         line(False, "settings", str(e))
+    state = task_state()
     print("INFO scheduled capture (%s): %s" % (TASK, {
         True: "on", False: "off (optional, only if the user asks: python install.py sync-on)",
-        None: "unknown (task absent or query failed)"}[task_state()]))
+        None: "unknown (task absent or query failed)"}[state]))
+    if state is not None:
+        line(_task_points_here(), "scheduled capture runs this folder's sync_cli.py",
+             "python install.py add")
     print("INFO a room is readable after a message arrives in it or it is opened "
           "once since KakaoTalk started; the first read takes about 10-60 s.")
     print("%d problem(s)." % bad)
@@ -401,8 +436,9 @@ def main(argv=None):
         print(_status())
         return 0
     if cmd in ("sync-on", "sync-off"):
-        print(_sync_task(cmd == "sync-off"))
-        return 0
+        out = _sync_task(cmd == "sync-off")
+        print(out)
+        return 1 if "failed" in out else 0
     if cmd == "doctor":
         return _doctor()
     if cmd not in ("add", "remove"):
@@ -411,15 +447,17 @@ def main(argv=None):
     remove = cmd == "remove"
     print("python :", PY)
     print("server :", SERVER)
-    print(_json_add(CLAUDE, remove))
-    print(_codex_add(remove))
-    print(_json_add(AGY, remove))
+    hosts = [_json_add(CLAUDE, remove), _codex_add(remove), _json_add(AGY, remove)]
+    print("\n".join(hosts))
     print(_skill(remove))
+    failed = any("NOT changed" in h for h in hosts)
     if not remove:
         print(_settings_first_run())
-        print(_refresh_task())
+        task = _refresh_task()
+        print(task)
+        failed |= "update failed" in task or "verification failed" in task
     print("Done. Restart open Claude / Codex / Antigravity sessions to apply.")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

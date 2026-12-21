@@ -102,6 +102,46 @@ def _locked(lock_path):
             msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def _convert_lock(lock_path, wait=900):
+    """One encryption switch at a time across processes; re-entrant in a thread.
+    Yields False only with wait=0 when another process holds it."""
+    held = getattr(_held, "paths", None)
+    if held is None:
+        held = _held.paths = set()
+    if lock_path is not None:
+        lock_path = os.path.normcase(os.path.abspath(lock_path))
+    if lock_path is None or lock_path in held:
+        yield True
+        return
+    with open(lock_path, "a+") as f:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if not wait:
+                    yield False
+                    return
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Another process is still converting the saved "
+                                       "logs. Try again later.") from None
+                time.sleep(0.2)
+        held.add(lock_path)
+        try:
+            yield True
+        finally:
+            held.discard(lock_path)
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+_MONTH_FILE = re.compile(r"\d{4}-\d{2}")    # released versions named mirrors <YYYY-MM>.jsonl
 _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *("COM%d" % i for i in range(1, 10)),
              *("LPT%d" % i for i in range(1, 10))}
@@ -197,6 +237,7 @@ class Accounts:
         self._plain = os.path.join(base_dir, "accounts.json")
         self._sealed = os.path.join(base_dir, "accounts.enc")
         self._lock = os.path.join(base_dir, "accounts.lock")
+        self._convert = os.path.join(base_dir, "convert.lock")
 
     def settings(self):
         out = dict(DEFAULT_SETTINGS)
@@ -268,15 +309,25 @@ class Accounts:
             self.vault.restore(master, checks, registry, legacy)
 
     def _read_registry(self):
-        if os.path.exists(self._sealed):
-            self.key_ready()
-            with open(self._sealed, "rb") as f:
+        # A concurrent mode switch writes the new file, then removes the old one.
+        for _ in range(3):
+            if os.path.exists(self._sealed):
+                self.key_ready()
                 try:
-                    return json.loads(self.vault.open(f.read(), b"accounts"))
+                    with open(self._sealed, "rb") as f:
+                        blob = f.read()
+                except FileNotFoundError:      # switched to plain meanwhile
+                    continue
+                try:
+                    return json.loads(self.vault.open(blob, b"accounts"))
                 except InvalidTag as e:
                     raise KeyMissing("Cannot open the account list. Check the recovery file "
                                      "and restore the right key (restore_key).") from e
-        return _load_json(self._plain, {})
+            if os.path.exists(self._plain) or not os.path.exists(self._sealed):
+                plain = _load_json(self._plain, None)
+                if plain is not None or not os.path.exists(self._sealed):
+                    return plain or {}
+        return {}
 
     def _write_registry(self, acc):
         if self.settings()["encrypt_logs"]:
@@ -368,7 +419,8 @@ class Accounts:
                 self._write_registry(acc)
         folder = os.path.join(root, d)
         readable = self._readable_dir(self._labels(acc)[key], folder)
-        return Store(folder, self.vault, self.settings, readable=readable)
+        return Store(folder, self.vault, self.settings, readable=readable,
+                     convert_lock=self._convert)
 
     def _readable_dir(self, label, d):
         """Find by ID suffix so account renames keep the same folder."""
@@ -439,24 +491,24 @@ class Accounts:
         return bad_rows, pending, len(other)
 
     def set_encryption(self, on, cache=None, report=None):
-        self.set_settings(encrypt_logs=bool(on))
-        stores = self.all_stores(report)
-        if cache is not None:
-            cache.update(stores)
-        # Store construction already converged unless the setting changed concurrently.
-        total = sum(st.converted for _, st in stores)
-        if stores and self.settings()["encrypt_logs"] != bool(on):
-            total += sum(st.converge() for _, st in stores)
-        elif not on:
-            for _, st in stores:
-                if not st.converted:
-                    st._finish_plain()
-        return total
+        # The lock keeps a concurrent opposite switch from finishing on a stale target.
+        with _convert_lock(self._convert):
+            self.set_settings(encrypt_logs=bool(on))
+            stores = self.all_stores(report)
+            if cache is not None:
+                cache.update(stores)
+            total = sum(st.converted for _, st in stores)
+            if not on:
+                for _, st in stores:
+                    if not st.converted:
+                        st._finish_plain()
+            return total
 
 
 class Store:
-    def __init__(self, base_dir, vault, settings, readable=None):
+    def __init__(self, base_dir, vault, settings, readable=None, convert_lock=None):
         self.base = base_dir
+        self._convert_lock = convert_lock
         self.vault = vault
         self._settings = settings
         self.readable = readable or os.path.join(base_dir, "readable")
@@ -469,7 +521,8 @@ class Store:
             os.makedirs(d, exist_ok=True)
         self._init_db()
         self.import_legacy()
-        self.converted = self.converge()     # resumes an interrupted switch
+        self.unconverted = 0
+        self.converted = self.converge(wait=0)   # resumes an interrupted switch
 
     def _connect(self):
         con = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
@@ -594,6 +647,9 @@ class Store:
             old = self._room(con, room_id)
             self._put_room(con, room_id, name=name or str(room_id), tracked=True,
                            auto=bool(auto))
+            if auto and old and not old[2].get("auto") and "delivered" in old[2]:
+                # Messages saved while it was not automatic are not new to a watcher.
+                self._start_at_tail(room_id, con)
         if old and name and old[2].get("name") != name and self._target() == PLAIN:
             self._rename_readable(room_id, name)
 
@@ -655,29 +711,64 @@ class Store:
         self.mirror(room_id)
         return written
 
-    def watch_pending(self, rooms, initial=False):
-        """Follow insertion order, including late messages and pages saved by other writers."""
-        pending = {}
-        with self._db(write=initial) as con:
+    def watch_pending(self, rooms):
+        """Follow insertion order, including late messages and pages saved by other writers.
+        A room seen for the first time starts at its current tail, not its archive; an empty
+        one at that time, so its first capture (recent history) is not new either.
+        A damaged row comes back as (pos, None) so the position still moves past it."""
+        pending, fresh, passed = {}, [], {}
+        with self._db() as con:
             for rid, fmt, blob in con.execute("SELECT id, fmt, info FROM rooms").fetchall():
-                info = self._unpack(blob, fmt, self._aad("room", rid))
+                try:
+                    info = self._unpack(blob, fmt, self._aad("room", rid))
+                except Exception:
+                    continue
                 room = info["room_id"]
                 if rooms is not None and room not in rooms:
                     continue
-                if initial and "delivered" not in info:
-                    # First watch starts at the current tail, not the entire archive.
-                    last, = con.execute("SELECT MAX(rowid) FROM messages WHERE room=?", (rid,)).fetchone()
-                    self._put_room(con, room, delivered=last or 0)
+                if "delivered" not in info:
+                    fresh.append(room)
                     continue
-                for pos, key, fmt, body in con.execute(
-                        "SELECT rowid, mkey, fmt, body FROM messages WHERE room=? AND rowid>? "
-                        "ORDER BY rowid", (rid, info.get("delivered", 0))):
-                    msg = self._unpack(body, fmt, self._aad("msg", rid, key))
+                since = int(info.get("since") or 0)
+                for pos, key, fmt, body, sent in con.execute(
+                        "SELECT rowid, mkey, fmt, body, sent_at FROM messages WHERE room=? "
+                        "AND rowid>? ORDER BY rowid", (rid, info.get("delivered", 0))):
+                    if sent < since:
+                        passed[room] = pos    # sent before the watch began
+                        continue
+                    try:
+                        msg = self._unpack(body, fmt, self._aad("msg", rid, key))
+                    except Exception:
+                        msg = None
                     pending.setdefault(room, []).append((pos, msg))
+        for room in fresh:
+            self._start_at_tail(room)
+        for room, pos in passed.items():
+            if room not in pending:
+                self.mark_delivered(room, pos)
         return pending
 
+    def _start_at_tail(self, room_id, con=None):
+        if con is None:
+            with self._db(write=True) as con:
+                return self._start_at_tail(room_id, con)
+        cur = self._room(con, room_id)
+        if not cur:
+            return
+        last, = con.execute("SELECT MAX(rowid) FROM messages WHERE room=?", (cur[0],)).fetchone()
+        if last is None:
+            # Nothing saved yet: messages sent before now (with a minute for clock skew)
+            # are the first capture's history, not new.
+            self._put_room(con, room_id, delivered=0, since=int(time.time()) - 60)
+            return
+        self._put_room(con, room_id, delivered=max(int(cur[2].get("delivered") or 0), last))
+
     def mark_delivered(self, room, pos):
+        """Never moves backwards, so an older watcher cannot replay delivered messages."""
         with self._db(write=True) as con:
+            cur = self._room(con, room)
+            if cur and int(cur[2].get("delivered") or 0) >= pos:
+                return
             self._put_room(con, room, delivered=pos)
 
     def _iter_messages(self, con, rid, since, until):
@@ -1047,7 +1138,8 @@ class Store:
                 folder = Path(self._room_dir(room_id, info["name"]))
                 for path in folder.glob("*.jsonl"):
                     with contextlib.suppress(OSError):
-                        if path.is_symlink() or not path.is_file():
+                        if (not _MONTH_FILE.fullmatch(path.stem) or path.is_symlink()
+                                or not path.is_file()):
                             continue
                         with path.open("rb") as f:
                             digest = hashlib.sha256()
@@ -1111,8 +1203,13 @@ class Store:
         self.files_kept.extend(str(p) for p in Path(self.readable).rglob("*")
                                if p.is_file() and p not in managed and str(p) not in self.files_kept)
 
-    def converge(self):
-        """Resume one transaction per room, then one file at a time."""
+    def converge(self, wait=900):
+        """Resume one transaction per room, then one file at a time. Opening a store
+        does not wait for a switch running elsewhere: mixed rows stay readable."""
+        with _convert_lock(self._convert_lock, wait) as got:
+            return self._converge() if got else 0
+
+    def _converge(self):
         target = self._target()
         changed = 0
         with self._db() as con:
@@ -1121,8 +1218,8 @@ class Store:
             if target == ENC:
                 quarantine = con.execute("SELECT id, raw FROM quarantine").fetchall()
         for rid in ids:
-            self._convert_room(rid, target)
-            changed += 1
+            if self._convert_room(rid, target):
+                changed += 1
         self.files_kept = []
         if target == ENC:
             if pending_files:
@@ -1134,6 +1231,8 @@ class Store:
                     with self._db(write=True) as con:
                         con.execute("UPDATE quarantine SET raw=? WHERE id=? AND raw=?",
                                     (self.vault.seal(raw, b"quarantine"), qid, raw))
+                        con.execute("INSERT OR REPLACE INTO meta VALUES('scrub', '1')")
+            self._scrub()                     # after every plain row was replaced
             self.files_kept.extend(str(p) for p in Path(self.base).glob("legacy-*/*")
                                    if p.is_file() and p.suffix != ".enc")
             if os.path.isdir(self.readable):
@@ -1179,11 +1278,37 @@ class Store:
             if len(mirrors) != count:
                 self._put_room(con, room_id, mirrors=mirrors)
 
+    def _scrub(self):
+        """Plain text replaced in place stays in free pages until the file is rebuilt,
+        and in the main file until the rebuilt pages are checkpointed. Stage '1' needs
+        VACUUM, '2' only a complete checkpoint; the flag goes once both are done."""
+        con = self._connect()
+        try:
+            row = con.execute("SELECT v FROM meta WHERE k='scrub'").fetchone()
+            if not row:
+                return
+            if row[0] == "1":
+                con.execute("VACUUM")
+                con.execute("UPDATE meta SET v='2' WHERE k='scrub'")
+            con.execute("PRAGMA busy_timeout=2000")   # don't hold up the caller for a reader
+            busy, _, _ = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not busy:
+                con.execute("DELETE FROM meta WHERE k='scrub'")
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass                              # busy or out of space: retried on the next open
+        finally:
+            con.close()
+
     def _convert_room(self, rid, target):
         with self._db(write=True) as con:
+            if self._target() != target:
+                return False                  # switched again meanwhile
             r = con.execute("SELECT fmt, info FROM rooms WHERE id=?", (rid,)).fetchone()
             if not r or r[0] == target:
-                return
+                return False
+            if target == ENC:                 # committed with the rows it covers
+                con.execute("INSERT OR REPLACE INTO meta VALUES('scrub', '1')")
             info = self._unpack(r[1], r[0], self._aad("room", rid))
             room_id = info["room_id"]
             if target == PLAIN:
@@ -1216,6 +1341,7 @@ class Store:
                             "mkey=? AND n=?",
                             (new, target, self._pack(meta, target, self._aad("att", rid, new, n)),
                              rid, mkey, n))
+        return True
 
     def _convert_files(self, target):
         with self._db() as con:

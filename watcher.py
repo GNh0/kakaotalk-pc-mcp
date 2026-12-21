@@ -62,7 +62,7 @@ def _setup(session, args):
 
 
 def _announce(session, store, rooms, out_file, event):
-    pending = store.watch_pending(rooms, initial=True) if store else {}
+    pending = store.watch_pending(rooms) if store else {}
     rec = {"event": event, "pid": session.pid,
            "account": ACC.label(session.account),
            "registered": store is not None}
@@ -77,8 +77,10 @@ def _announce(session, store, rooms, out_file, event):
 
 
 def _deliver(session, store, pending, out_file):
+    if pending and not ACC.is_registered(session.account):
+        return                        # unregistered meanwhile: emit nothing more
     for rid, rows in pending.items():
-        if any(m.get("attachment") for _, m in rows):
+        if any(m and m.get("attachment") for _, m in rows):
             try:                      # links expire within days
                 store.fetch_attachments(rid, engine.fetch_to_file)
             except Exception as e:
@@ -86,14 +88,20 @@ def _deliver(session, store, pending, out_file):
                        "reason": str(e)}, out_file)
         name = session.room_name(rid)
         label = ACC.label(session.account)
-        last = None
+        last, damaged = None, 0
         try:
             for pos, m in rows:
-                _emit(dict(m, account=label, event="message", room_id=rid, room=name), out_file)
+                if m is None:
+                    damaged += 1      # unreadable row: skip it, keep going
+                else:
+                    _emit(dict(m, account=label, event="message", room_id=rid, room=name),
+                          out_file)
                 last = pos
         finally:
             if last is not None:
                 store.mark_delivered(rid, last)
+            if damaged:
+                _emit({"event": "damaged", "room_id": rid, "skipped": damaged}, out_file)
 
 
 def main(argv=None):
@@ -152,6 +160,8 @@ def main(argv=None):
         for rid in failures.keys() - cur.keys():
             del failures[rid]
         changed = [rid for rid, mt in cur.items() if mt > mtimes.get(rid, 0) + 0.0005]
+        if changed and not ACC.is_registered(session.account):
+            continue                  # unregistered meanwhile: the next pass re-runs setup
         for rid in changed:
             reason, delay, due = failures.get(rid, (None, 0, 0))
             if due and time.monotonic() < due:

@@ -16,8 +16,8 @@ The installer can also add a small skill that guides the AI.
 
 - Windows, Python 3.11+ with SQLite support for `sqlite3.Connection.deserialize`,
   and the dependencies in `requirements.txt`.
-  The server runs on MCP SDK 1.30+ (`mcp.server.fastmcp`) and 2.x
-  (`mcp.server.mcpserver`); `requirements.txt` pins `mcp>=1.30,<3`.
+  The server runs on MCP SDK 1.23+ (`mcp.server.fastmcp`) and 2.x
+  (`mcp.server.mcpserver`); `requirements.txt` pins `mcp>=1.23,<3`, so an installed 1.x SDK is kept.
 - For **live reads**, run KakaoTalk for Windows (v26.x) and log in with a
   registered account. A room normally becomes readable after you open it or
   receive a message in it this session. Saved logs can be read with the app
@@ -87,8 +87,8 @@ Check `last_captured` and any note before assuming a log is current.
 
 Continuous recording needs a separate choice for the room (`track` with
 `auto=True`). This does not start the scheduled task. Enable that separately
-with `sync-on` only if wanted. Auto rooms do not refresh on `read_log`; use
-`sync` to request a capture now. The first capture starts with up to 1,000
+with `sync-on` only if wanted. Auto rooms refresh on `read_log` only while the
+scheduled task is off; use `sync` to request a capture now. The first capture starts with up to 1,000
 recent messages. Later captures overlap and page by time and log ID,
 including messages in the same second. Each account has a
 separate SQLite database with WAL and short write transactions.
@@ -100,7 +100,12 @@ python watcher.py --interval 3 --out watch.log
 ```
 
 By default, the watcher follows auto rooms of the current registered account.
-It emits events as JSON lines (NDJSON). `--out` appends messages, account and
+It emits events as JSON lines (NDJSON). A room starts at its newest saved
+message the first time the watcher sees it (and when it becomes auto again);
+a room with nothing saved yet starts at that moment, so older messages in its
+first capture are not emitted. After that, messages saved by any process since the last delivery are emitted,
+also after a restart. An unreadable row is skipped and reported as a
+`damaged` event. `--out` appends messages, account and
 room names in **plaintext** even with `encrypt_logs` on. Protect it like an export.
 
 ## How it works
@@ -168,11 +173,14 @@ readable/<account>_<id>/<room>_<id>/ plain mode only: <YYYY-MM>.jsonl + attachme
 - **Plain:** the database keeps readable rows and each room has monthly
   `.jsonl` files and saved attachments with readable, timestamped names.
   Mode changes convert registered accounts only; `other_accounts_unconverted`
-  counts skipped stores. Repeat the request to resume. Re-encryption removes
+  counts skipped stores. Repeat the request to resume. One switch runs at a
+  time across processes. After encrypting, the database file is rebuilt so no
+  plain text stays in its free space. Re-encryption removes
   managed copies only. Check `files_kept` for retained files, `mirror_redirects`
   for alternate JSONL paths and `attachments_unconverted` for pending copies.
-- **Attachments:** decide whether to keep copies when prompted. The setup
-  question appears at most once per server process while unanswered.
+- **Attachments:** decide whether to keep copies when prompted. Other tools
+  carry the setup question at most once per server process while unanswered;
+  `status` repeats it with `setup_pending: true` until it is answered.
   Recommended: images and files up to 25 MB each, videos off. Links expire
   (photos in about three days). Automatic copies are checked against size
   and SHA-1 when provided; conflicting filenames are made unique.

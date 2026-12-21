@@ -39,7 +39,8 @@ def _resolve_any(s, query):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Capture new KakaoTalk messages into logs.")
     ap.add_argument("--rooms", default="",
-                    help="comma/space separated room_ids or names; empty = whole watchlist")
+                    help="comma/space separated room_ids or names; empty = rooms set to "
+                         "record automatically")
     ap.add_argument("--quiet", action="store_true", help="only print on error or new messages")
     ap.add_argument("--log", default="", help="also append output to this file (for scheduled runs)")
     args = ap.parse_args(argv)
@@ -95,6 +96,9 @@ def main(argv=None):
     parts = []
     for i, (rid, name) in enumerate(targets, 1):
         label = "room %d" % i if hide else name
+        if not accounts.is_registered(s.account):
+            parts.append("stopped: account unregistered")
+            break
         try:
             n = len(store.capture(rid, s.fetcher(rid)))
             total_new += n
@@ -111,7 +115,8 @@ def main(argv=None):
             parts.append("%s files skip(%s)" % (label, _reason(e, hide)))
 
     _compact_daily(store, data)
-    if total_new or not args.quiet or any("skip(" in p or "failed" in p for p in parts):
+    if total_new or not args.quiet or any("skip(" in p or "failed" in p or "stopped" in p
+                                          for p in parts):
         detail = "; ".join(parts) if parts else "no new messages"
         who = "" if hide else "[%s] " % accounts.label(s.account)
         emit("[%s] %ssynced %d room(s), %d new, %d file(s) -- %s"
